@@ -62,6 +62,13 @@ var ErrUpstreamRead = errors.New("docker response could not be read")
 func decodeJSON(r io.Reader, maxBytes, hint int64, dst any) error {
 	buf := getBuffer()
 	defer putBuffer(buf)
+	return decodeJSONBuffer(r, maxBytes, hint, dst, buf)
+}
+
+// decodeJSONBuffer leaves the scratch buffer with its caller so an inspect can
+// reuse it for the reply. Unmarshal copies the strings and map keys out of it.
+func decodeJSONBuffer(r io.Reader, maxBytes, hint int64, dst any, buf *bytes.Buffer) error {
+	buf.Reset()
 
 	// Without this, ReadFrom doubles its way up to the response size, copying
 	// everything it has read at every step: a megabyte arrives through eleven
@@ -132,6 +139,11 @@ func writeError(w http.ResponseWriter, status int, body []byte) {
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	buf := getBuffer()
 	defer putBuffer(buf)
+	writeJSONBuffer(w, status, value, buf)
+}
+
+func writeJSONBuffer(w http.ResponseWriter, status int, value any, buf *bytes.Buffer) {
+	buf.Reset()
 
 	if err := encodeJSON(buf, value); err != nil {
 		// Encode marshals the whole value before it writes any of it, so a

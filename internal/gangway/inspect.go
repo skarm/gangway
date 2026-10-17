@@ -1,9 +1,11 @@
 package gangway
 
 import (
+	"bytes"
 	"errors"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -29,8 +31,11 @@ type containerResponse struct {
 }
 
 func (h *Handler) handleContainerInspect(w http.ResponseWriter, r *http.Request, path string) {
+	buf := getBuffer()
+	defer putBuffer(buf)
+
 	var decoded containerInspect
-	if !h.fetchJSON(w, r, path, &decoded) {
+	if !h.fetchJSON(w, r, path, &decoded, buf) {
 		return
 	}
 
@@ -42,7 +47,7 @@ func (h *Handler) handleContainerInspect(w http.ResponseWriter, r *http.Request,
 	config := *decoded.Config
 	config.Labels = h.filterLabels(config.Labels)
 
-	writeJSON(w, http.StatusOK, containerResponse{Config: config})
+	writeJSONBuffer(w, http.StatusOK, containerResponse{Config: config}, buf)
 }
 
 // filterLabels keeps only the labels an operator asked for. With no allowlist
@@ -72,6 +77,14 @@ func (h *Handler) filterLabels(labels map[string]string) map[string]string {
 
 // allowsLabel reports whether a label key matches the configured allowlist.
 func (h *Handler) allowsLabel(key string) bool {
+	// Small policies are cheaper to scan. Larger policies are sorted and have
+	// no prefix covered by another, so only the key's immediate predecessor
+	// can match: a different intervening prefix would be covered too.
+	if len(h.labelPrefixes) > 8 {
+		at, exact := slices.BinarySearch(h.labelPrefixes, key)
+		return exact || (at > 0 && strings.HasPrefix(key, h.labelPrefixes[at-1]))
+	}
+
 	for _, prefix := range h.labelPrefixes {
 		if strings.HasPrefix(key, prefix) {
 			return true
@@ -79,6 +92,23 @@ func (h *Handler) allowsLabel(key string) bool {
 	}
 
 	return false
+}
+
+// prepareLabelPrefixes preserves the union of allowed prefixes without
+// modifying the caller's configuration. Sorting once lets large policies use
+// a logarithmic search for each label instead of scanning the whole policy.
+func prepareLabelPrefixes(prefixes []string) []string {
+	ordered := slices.Clone(prefixes)
+	slices.Sort(ordered)
+	kept := ordered[:0]
+
+	for _, prefix := range ordered {
+		if len(kept) == 0 || !strings.HasPrefix(prefix, kept[len(kept)-1]) {
+			kept = append(kept, prefix)
+		}
+	}
+
+	return kept
 }
 
 // imageInspect is both the subset decoded from Docker and the response body,
@@ -91,7 +121,7 @@ type imageInspect struct {
 func (h *Handler) handleImageInspect(w http.ResponseWriter, r *http.Request, path string) {
 	var decoded imageInspect
 
-	if !h.fetchJSON(w, r, path, &decoded) {
+	if !h.fetchJSON(w, r, path, &decoded, nil) {
 		return
 	}
 
@@ -106,7 +136,7 @@ func (h *Handler) handleImageInspect(w http.ResponseWriter, r *http.Request, pat
 // fetchJSON performs the upstream inspect request and decodes only the fields
 // dst declares. On any failure it writes the client response itself and reports
 // false, so no upstream body can reach the client by accident.
-func (h *Handler) fetchJSON(w http.ResponseWriter, r *http.Request, path string, dst any) bool {
+func (h *Handler) fetchJSON(w http.ResponseWriter, r *http.Request, path string, dst any, buf *bytes.Buffer) bool {
 	resp, err := h.request(r.Context(), http.MethodGet, path)
 	if err != nil {
 		h.writeUpstreamUnavailable(w, r, err)
@@ -121,7 +151,15 @@ func (h *Handler) fetchJSON(w http.ResponseWriter, r *http.Request, path string,
 
 	// ContentLength is -1 when the daemon sent no length or framed the response
 	// in chunks, which decodeJSON reads as "no hint" rather than as a size.
-	if err := decodeJSON(resp.Body, h.maxResponseBytes, resp.ContentLength, dst); err != nil {
+	// Image replies are small and already reuse the bounded pool between read
+	// and write. Containers can carry labels past that pool's retention cap;
+	// keeping their scratch buffer avoids allocating a second large buffer.
+	if buf == nil {
+		err = decodeJSON(resp.Body, h.maxResponseBytes, resp.ContentLength, dst)
+	} else {
+		err = decodeJSONBuffer(resp.Body, h.maxResponseBytes, resp.ContentLength, dst, buf)
+	}
+	if err != nil {
 		h.writeUpstreamInvalid(w, r, err)
 		return false
 	}

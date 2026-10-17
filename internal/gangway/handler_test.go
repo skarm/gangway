@@ -3,11 +3,14 @@ package gangway_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -416,4 +419,59 @@ func TestDeniedRequestsAreDebugRecords(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLabelPoliciesPreservePrefixUnion(t *testing.T) {
+	for _, count := range []int{0, 1, 4, 8, 9, 32, 64} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			prefixes := make([]string, count)
+			for i := range prefixes {
+				prefixes[i] = fmt.Sprintf("prefix.%02d.", count-i)
+			}
+			if count >= 4 {
+				// With an overlapping policy the nearest predecessor alone
+				// would miss "abd" unless the covered "abc" is removed.
+				copy(prefixes, []string{"a", "abc", "a", "é."})
+			}
+			before := slices.Clone(prefixes)
+			h := newHandlerWithConfig(t, gangway.Config{DockerSocket: "/unused.sock", LabelPrefixes: prefixes})
+			if !slices.Equal(prefixes, before) {
+				t.Fatal("constructing a handler changed its caller's policy")
+			}
+			labels := map[string]string{"": "empty", "a": "exact", "abd": "covered", "0": "before", "zz": "after", "é.key": "unicode"}
+			for i := range 66 {
+				labels[fmt.Sprintf("prefix.%02d.key", i)] = fmt.Sprint(i)
+				labels[fmt.Sprintf("prefix.%02d", i)] = "shorter than prefix"
+			}
+			want := maps.Clone(labels)
+			if count != 0 {
+				maps.DeleteFunc(want, func(key, _ string) bool {
+					return !slices.ContainsFunc(prefixes, func(prefix string) bool { return strings.HasPrefix(key, prefix) })
+				})
+			}
+			if got := h.FilterLabels(labels); !maps.Equal(got, want) {
+				t.Errorf("filtered labels = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func FuzzLabelPrefixPolicy(f *testing.F) {
+	f.Add("a,abc,a,é.,z.,t.,r.,n.,u.,x.,b.,c.,d.", "abd")
+	f.Add("io.spiffe.,io.example.", "io.spiffe.team")
+	f.Fuzz(func(t *testing.T, policy, key string) {
+		if len(policy) > 4096 || len(key) > 1024 {
+			return
+		}
+		prefixes := strings.Split(policy, ",")
+		if len(prefixes) > 64 || slices.Contains(prefixes, "") {
+			return
+		}
+		h := newHandlerWithConfig(t, gangway.Config{DockerSocket: "/unused.sock", LabelPrefixes: prefixes})
+		want := slices.ContainsFunc(prefixes, func(prefix string) bool { return strings.HasPrefix(key, prefix) })
+		_, got := h.FilterLabels(map[string]string{key: "value"})[key]
+		if got != want {
+			t.Fatalf("policy %q, key %q: kept %v, want %v", policy, key, got, want)
+		}
+	})
 }

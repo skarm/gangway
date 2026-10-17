@@ -19,7 +19,7 @@ env:
   GOFLAGS: -mod=readonly
   # Pinned and checksum-verified through the module proxy, like a dependency.
   GOVULNCHECK_VERSION: v1.8.0
-  STATICCHECK_VERSION: v0.8.1
+  STATICCHECK_VERSION: v0.8.2
   ACTIONLINT_VERSION: v1.7.12
   DOCKER_BUILDKIT: "1"
 

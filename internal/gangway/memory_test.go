@@ -2,13 +2,28 @@ package gangway
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"runtime/pprof"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // labelAlphabet is 64 characters that need no JSON escaping, which is what lets
@@ -236,4 +251,614 @@ func TestMemoryLimitWarningTracksTheConfiguredLimits(t *testing.T) {
 			}
 		})
 	}
+}
+
+// These fixtures model metadata shapes, not measured production traffic.
+// Construction and verification are outside the timed part of each benchmark.
+func performanceContainer(labels, valueBytes, envBytes int) []byte {
+	values := make(map[string]string, labels)
+	for i := range labels {
+		values[fmt.Sprintf("io.example.annotation.%04d", i)] = strings.Repeat("v", valueBytes)
+	}
+	body, err := json.Marshal(map[string]any{
+		"Id": strings.Repeat("a", 64),
+		"Config": map[string]any{
+			"Image":  "registry.example.com/team/app:v1",
+			"Labels": values,
+			"Env":    []string{"SECRET=" + strings.Repeat("x", envBytes)},
+		},
+		"HostConfig": map[string]any{"Binds": []string{"/private:/data"}},
+		"State":      map[string]any{"Status": "running", "Pid": 1234},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return body
+}
+
+func performanceImage() []byte {
+	layers := make([]string, 128)
+	for i := range layers {
+		layers[i] = "sha256:" + strings.Repeat("a", 64)
+	}
+	body, err := json.Marshal(map[string]any{
+		"Id":          "sha256:" + strings.Repeat("b", 64),
+		"RepoDigests": []string{"registry.example.com/team/app@sha256:" + strings.Repeat("c", 64)},
+		"RootFS":      map[string]any{"Type": "layers", "Layers": layers},
+		"Config":      map[string]any{"Env": []string{strings.Repeat("x", 2048)}},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return body
+}
+
+func performanceLogger() *slog.Logger {
+	return slog.New(slog.NewJSONHandler(io.Discard, nil))
+}
+
+func performanceSocketDir(tb testing.TB) string {
+	tb.Helper()
+	dir, err := os.MkdirTemp("/tmp", "gw-perf-")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			tb.Error(err)
+		}
+	})
+	return dir
+}
+
+func performanceUpstream(tb testing.TB, body []byte) (string, *atomic.Int64) {
+	tb.Helper()
+	socket := filepath.Join(performanceSocketDir(tb), "docker.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	connections := new(atomic.Int64)
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == pingPath {
+				w.Header().Set("Api-Version", "1.56")
+				w.Header().Set("Content-Length", "2")
+				_, _ = io.WriteString(w, "OK")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			_, _ = w.Write(body)
+		}),
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				connections.Add(1)
+			}
+		},
+	}
+	go func() { _ = server.Serve(listener) }()
+	tb.Cleanup(func() { _ = server.Close() })
+	return socket, connections
+}
+
+func BenchmarkDecodeJSON(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{"small", performanceContainer(12, 24, 2048)},
+		{"labels", performanceContainer(256, 64, 8192)},
+		{"large", performanceContainer(1024, 192, 128<<10)},
+		{"dense", denseLabelsBody(1<<20, "")},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(tc.body)))
+			for b.Loop() {
+				var decoded containerInspect
+				if err := decodeJSON(bytes.NewReader(tc.body), 1<<20, int64(len(tc.body)), &decoded); err != nil {
+					b.Fatal(err)
+				}
+				if decoded.Config == nil || len(decoded.Config.Labels) == 0 {
+					b.Fatal("fixture was not decoded")
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkInspectPipeline(b *testing.B) {
+	for _, count := range []int{0, 4, 64} {
+		b.Run(fmt.Sprintf("prefixes%d", count), func(b *testing.B) {
+			body := performanceContainer(256, 64, 8192)
+			cfg := Config{DockerSocket: "/unused.sock", Logger: performanceLogger()}
+			for i := range count {
+				cfg.LabelPrefixes = append(cfg.LabelPrefixes, fmt.Sprintf("unmatched.%02d.", i))
+			}
+			h, err := NewHandler(cfg)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(h.Close)
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				var decoded containerInspect
+				if err := decodeJSON(bytes.NewReader(body), 1<<20, int64(len(body)), &decoded); err != nil {
+					b.Fatal(err)
+				}
+				cfg := *decoded.Config
+				cfg.Labels = h.filterLabels(cfg.Labels)
+				buf := getBuffer()
+				err := encodeJSON(buf, containerResponse{Config: cfg})
+				putBuffer(buf)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// Keep policies cover both favorable and unfavorable orderings of the original
+// linear scan. Measuring misses alone would hide a common-match regression.
+func BenchmarkInspectPolicyKeep(b *testing.B) {
+	for _, at := range []int{0, 63} {
+		b.Run(fmt.Sprintf("matchAt%d", at), func(b *testing.B) {
+			body := performanceContainer(256, 64, 8192)
+			cfg := Config{DockerSocket: "/unused.sock", Logger: performanceLogger()}
+			for i := range 64 {
+				cfg.LabelPrefixes = append(cfg.LabelPrefixes, fmt.Sprintf("unmatched.%02d.", i))
+			}
+			cfg.LabelPrefixes[at] = "io.example."
+			h, err := NewHandler(cfg)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(h.Close)
+			b.ReportAllocs()
+			for b.Loop() {
+				var decoded containerInspect
+				if err := decodeJSON(bytes.NewReader(body), 1<<20, int64(len(body)), &decoded); err != nil {
+					b.Fatal(err)
+				}
+				cfg := *decoded.Config
+				cfg.Labels = h.filterLabels(cfg.Labels)
+				if len(cfg.Labels) != 256 {
+					b.Fatal("policy dropped allowed labels")
+				}
+				buf := getBuffer()
+				err := encodeJSON(buf, containerResponse{Config: cfg})
+				putBuffer(buf)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkProxy includes both HTTP connections, header parsing, upstream
+// transport, decoding/filtering/encoding and reading the complete client reply.
+// The mock daemon is in process; no benchmark talks to the real Docker socket.
+func BenchmarkProxy(b *testing.B) {
+	for _, tc := range []struct {
+		name, method, path string
+		body               []byte
+	}{
+		{"container_small", "GET", "/v1.56/containers/" + strings.Repeat("a", 64) + "/json", performanceContainer(12, 24, 2048)},
+		{"container_labels", "GET", "/v1.56/containers/" + strings.Repeat("a", 64) + "/json", performanceContainer(256, 64, 8192)},
+		{"container_large", "GET", "/v1.56/containers/" + strings.Repeat("a", 64) + "/json", performanceContainer(1024, 192, 128<<10)},
+		{"container_prefix64", "GET", "/v1.56/containers/" + strings.Repeat("a", 64) + "/json", performanceContainer(256, 64, 8192)},
+		{"container_dense", "GET", "/v1.56/containers/" + strings.Repeat("a", 64) + "/json", denseLabelsBody(1<<20, "")},
+		{"image", "GET", "/v1.56/images/registry.example.com/team/app:v1/json", performanceImage()},
+		{"ping_GET", "GET", pingPath, nil},
+		{"ping_HEAD", "HEAD", pingPath, nil},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			socket, connections := performanceUpstream(b, tc.body)
+			cfg := Config{DockerSocket: socket, Logger: performanceLogger()}
+			if tc.name == "container_prefix64" {
+				cfg.LabelPrefixes = strings.Split(performancePrefixes(64), ",")
+			}
+			h, err := NewHandler(cfg)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(h.Close)
+			proxySocket := filepath.Join(performanceSocketDir(b), "proxy.sock")
+			listener, err := Listen(proxySocket, 0o600)
+			if err != nil {
+				b.Fatal(err)
+			}
+			server := NewServer(h, h.UpstreamTimeout(), performanceLogger())
+			go func() { _ = server.Serve(LimitConnections(listener, 32)) }()
+			b.Cleanup(func() { _ = server.Close() })
+			transport := &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "unix", proxySocket)
+				},
+				MaxIdleConnsPerHost: 32,
+			}
+			b.Cleanup(transport.CloseIdleConnections)
+			client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+			request := func() error {
+				req, err := http.NewRequest(tc.method, upstreamHost+tc.path, nil)
+				if err != nil {
+					return err
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					return err
+				}
+				_, readErr := io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					return fmt.Errorf("HTTP %d", resp.StatusCode)
+				}
+				return readErr
+			}
+			if err := request(); err != nil {
+				b.Fatal(err)
+			}
+			started := connections.Load()
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					if err := request(); err != nil {
+						b.Error(err)
+						return
+					}
+				}
+			})
+			b.StopTimer()
+			b.ReportMetric(float64(connections.Load()-started)/float64(b.N), "dials/op")
+		})
+	}
+}
+
+// TestPerformanceProcess is an opt-in, multi-process load/profiling harness.
+// Only test binaries contain this instrumentation; no diagnostic endpoint is
+// added to the service. The proxy and load generator can use separate quotas.
+func TestPerformanceProcess(t *testing.T) {
+	role := os.Getenv("GANGWAY_PERF_ROLE")
+	if role == "" {
+		t.Skip("opt-in performance process")
+	}
+	root := os.Getenv("GANGWAY_PERF_SOCKET_DIR")
+	output := os.Getenv("GANGWAY_PERF_OUTPUT")
+	if root == "" || output == "" {
+		t.Fatal("GANGWAY_PERF_SOCKET_DIR and GANGWAY_PERF_OUTPUT are required")
+	}
+	for _, dir := range []string{root, output} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(output, role+".pid"), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	switch role {
+	case "backend":
+		performanceBackendProcess(t, root, output)
+	case "proxy":
+		performanceProxyProcess(t, root, output)
+	case "client":
+		performanceClientProcess(t, root, output)
+	default:
+		t.Fatalf("unknown performance role %q", role)
+	}
+}
+
+func performanceEnvInt(name string, fallback int) int {
+	if value := os.Getenv(name); value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 0 {
+			panic("invalid " + name)
+		}
+		return n
+	}
+	return fallback
+}
+
+func performanceWriteJSON(t *testing.T, path string, value any) {
+	t.Helper()
+	body, err := json.MarshalIndent(value, "", "  ")
+	if err == nil {
+		err = os.WriteFile(path, body, 0o600)
+	}
+	if err != nil {
+		t.Error(err)
+	}
+}
+
+func performanceBackendProcess(t *testing.T, root, output string) {
+	scenario := os.Getenv("GANGWAY_PERF_SCENARIO")
+	body := performanceContainer(12, 24, 2048)
+	if scenario == "labels" {
+		body = performanceContainer(256, 64, 8192)
+	} else if scenario == "large" {
+		body = performanceContainer(1024, 192, 128<<10)
+	} else if scenario == "dense" {
+		body = denseLabelsBody(1<<20, "")
+	}
+	image := performanceImage()
+	listener, err := net.Listen("unix", filepath.Join(root, "docker.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var connections, requests, canceled atomic.Int64
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			if scenario == "slow" || scenario == "cancel" || scenario == "timeout" {
+				delay := 20 * time.Millisecond
+				if scenario == "timeout" {
+					delay = 200 * time.Millisecond
+				}
+				timer := time.NewTimer(delay)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+				case <-r.Context().Done():
+					canceled.Add(1)
+					return
+				}
+			}
+			reply := body
+			if r.URL.Path == pingPath {
+				reply = []byte("OK")
+				w.Header().Set("Api-Version", "1.56")
+			} else if strings.Contains(r.URL.Path, "/images/") {
+				reply = image
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(reply)))
+			_, _ = w.Write(reply)
+		}),
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				connections.Add(1)
+			}
+		},
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	<-ctx.Done()
+	_ = server.Close()
+	<-done
+	performanceWriteJSON(t, filepath.Join(output, "backend.json"), map[string]int64{
+		"requests": requests.Load(), "connections": connections.Load(), "canceled": canceled.Load(),
+	})
+}
+
+type performanceSample struct {
+	ElapsedSeconds float64
+	CPUSeconds     float64
+	HeapAlloc      uint64
+	HeapInuse      uint64
+	TotalAlloc     uint64
+	NumGC          uint32
+	PauseTotalNs   uint64
+	GCCPUFraction  float64
+	Goroutines     int
+	MaxRSSBytes    int64
+}
+
+func performanceReadSample(start time.Time) performanceSample {
+	var memory runtime.MemStats
+	runtime.ReadMemStats(&memory)
+	var usage syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &usage)
+	rss := int64(usage.Maxrss)
+	if runtime.GOOS == "linux" {
+		rss *= 1024
+	}
+	return performanceSample{
+		ElapsedSeconds: time.Since(start).Seconds(),
+		CPUSeconds:     float64(usage.Utime.Sec+usage.Stime.Sec) + float64(usage.Utime.Usec+usage.Stime.Usec)/1e6,
+		HeapAlloc:      memory.HeapAlloc,
+		HeapInuse:      memory.HeapInuse,
+		TotalAlloc:     memory.TotalAlloc,
+		NumGC:          memory.NumGC,
+		PauseTotalNs:   memory.PauseTotalNs,
+		GCCPUFraction:  memory.GCCPUFraction,
+		Goroutines:     runtime.NumGoroutine(),
+		MaxRSSBytes:    rss,
+	}
+}
+
+func performanceSaveProfile(t *testing.T, output, name, profile string, debug int) {
+	t.Helper()
+	file, err := os.Create(filepath.Join(output, name))
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	defer file.Close()
+	if err := pprof.Lookup(profile).WriteTo(file, debug); err != nil {
+		t.Error(err)
+	}
+}
+
+func performanceProxyProcess(t *testing.T, root, output string) {
+	args := []string{
+		"--listen-socket=" + filepath.Join(root, "proxy.sock"),
+		"--docker-socket=" + filepath.Join(root, "docker.sock"),
+		"--max-rate=" + strconv.Itoa(performanceEnvInt("GANGWAY_PERF_RATE", 0)),
+	}
+	if count := performanceEnvInt("GANGWAY_PERF_PREFIXES", 0); count > 0 {
+		args = append(args, "--label-prefix="+performancePrefixes(count))
+	}
+	if os.Getenv("GANGWAY_PERF_SCENARIO") == "timeout" {
+		args = append(args, "--upstream-timeout=100ms")
+	}
+	opts, err := Parse(args, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if supportPeerCredentials() == nil {
+		opts.Peers = PeerPolicy{UIDs: []uint32{uint32(os.Geteuid())}}
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	start := time.Now()
+	samples := []performanceSample{performanceReadSample(start)}
+	stopSampling, sampled := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(sampled)
+		tick := time.NewTicker(500 * time.Millisecond)
+		defer tick.Stop()
+		count := 0
+		for {
+			select {
+			case <-stopSampling:
+				return
+			case <-tick.C:
+				samples = append(samples, performanceReadSample(start))
+				count++
+				if count == 6 || count == 20 || count == 60 {
+					performanceSaveProfile(t, output, fmt.Sprintf("goroutine-%d.txt", count), "goroutine", 2)
+					if os.Getenv("GANGWAY_PERF_HEAP") == "1" {
+						runtime.GC()
+						performanceSaveProfile(t, output, fmt.Sprintf("heap-%d.pprof", count), "heap", 0)
+					}
+				}
+			}
+		}
+	}()
+	err = Run(ctx, opts, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	close(stopSampling)
+	<-sampled
+	samples = append(samples, performanceReadSample(start))
+	time.Sleep(200 * time.Millisecond)
+	samples = append(samples, performanceReadSample(start))
+	if os.Getenv("GANGWAY_PERF_HEAP") == "1" {
+		// Separate live retention from garbage left by the last requests and
+		// clear both generations of sync.Pool's GC-managed cache.
+		runtime.GC()
+		runtime.GC()
+		samples = append(samples, performanceReadSample(start))
+		performanceSaveProfile(t, output, "heap-stopped.pprof", "heap", 0)
+	}
+	performanceSaveProfile(t, output, "goroutine-stopped.txt", "goroutine", 2)
+	performanceWriteJSON(t, filepath.Join(output, "proxy.json"), samples)
+	if err != nil {
+		t.Error(err)
+	}
+}
+
+func performancePrefixes(count int) string {
+	prefixes := make([]string, count)
+	for i := range prefixes {
+		prefixes[i] = fmt.Sprintf("unmatched.%02d.", i)
+	}
+	return strings.Join(prefixes, ",")
+}
+
+func performanceClientProcess(t *testing.T, root, output string) {
+	clients := performanceEnvInt("GANGWAY_PERF_CLIENTS", 8)
+	if clients < 1 {
+		t.Fatal("at least one client is required")
+	}
+	duration := time.Duration(performanceEnvInt("GANGWAY_PERF_SECONDS", 10)) * time.Second
+	scenario := os.Getenv("GANGWAY_PERF_SCENARIO")
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(root, "proxy.sock"))
+		},
+		MaxIdleConns: clients, MaxIdleConnsPerHost: clients, MaxConnsPerHost: clients,
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
+	ready := false
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+		resp, err := client.Head(upstreamHost + pingPath)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK || (scenario == "timeout" && resp.StatusCode == http.StatusGatewayTimeout) {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("proxy never became ready")
+	}
+	type result struct {
+		Latencies []int64
+		Statuses  map[int]int
+		Errors    int
+	}
+	results := make([]result, clients)
+	start := time.Now()
+	deadline := start.Add(duration)
+	var workers sync.WaitGroup
+	for i := range results {
+		workers.Go(func() {
+			res := &results[i]
+			res.Statuses = make(map[int]int)
+			path := "/v1.56/containers/" + strings.Repeat("a", 64) + "/json"
+			for time.Now().Before(deadline) {
+				target := path
+				if scenario == "mixed" && len(res.Latencies)%2 == 1 {
+					target = "/v1.56/images/app:v1/json"
+				} else if scenario == "ping" {
+					target = pingPath
+				} else if scenario == "denied" {
+					target = "/containers/json"
+				}
+				ctx := context.Background()
+				cancel := func() {}
+				if scenario == "cancel" {
+					ctx, cancel = context.WithTimeout(ctx, 2*time.Millisecond)
+				}
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstreamHost+target, nil)
+				if err != nil {
+					cancel()
+					t.Error(err)
+					return
+				}
+				before := time.Now()
+				resp, err := client.Do(req)
+				if err == nil {
+					_, err = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					res.Statuses[resp.StatusCode]++
+				}
+				cancel()
+				if err != nil {
+					res.Errors++
+				}
+				res.Latencies = append(res.Latencies, time.Since(before).Nanoseconds())
+			}
+		})
+	}
+	workers.Wait()
+	elapsed := time.Since(start).Seconds()
+	var all []int64
+	statuses := make(map[int]int)
+	errors := 0
+	for _, res := range results {
+		all = append(all, res.Latencies...)
+		for status, n := range res.Statuses {
+			statuses[status] += n
+		}
+		errors += res.Errors
+	}
+	if len(all) == 0 {
+		t.Fatal("load produced no requests")
+	}
+	slices.Sort(all)
+	percentile := func(p float64) float64 { return float64(all[int(float64(len(all)-1)*p)]) / 1e6 }
+	performanceWriteJSON(t, filepath.Join(output, "client.json"), map[string]any{
+		"scenario": scenario, "clients": clients, "seconds": elapsed,
+		"requests": len(all), "requests_per_second": float64(len(all)) / elapsed,
+		"p50_ms": percentile(0.50), "p95_ms": percentile(0.95), "p99_ms": percentile(0.99),
+		"statuses": statuses, "errors": errors,
+	})
 }

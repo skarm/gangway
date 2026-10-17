@@ -55,7 +55,7 @@ func (h *Handler) writeUpstreamStatus(w http.ResponseWriter, r *http.Request, re
 	// A body that stalls or is cut short mid-drain means the daemon failed to
 	// answer, not that it answered with this status.
 	err := h.drain(resp)
-	if isTimeout(err) || r.Context().Err() != nil {
+	if err != nil || r.Context().Err() != nil {
 		h.writeUpstreamUnavailable(w, r, err)
 		return
 	}

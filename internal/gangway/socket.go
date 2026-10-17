@@ -37,6 +37,12 @@ type unixListener struct {
 	closeErr  error
 }
 
+// Addr reports the published name rather than the private staging name the
+// underlying listener was bound to, which no longer exists after publication.
+func (l *unixListener) Addr() net.Addr {
+	return &net.UnixAddr{Name: l.path, Net: "unix"}
+}
+
 func (l *unixListener) Close() error {
 	l.closeOnce.Do(func() {
 		l.closeErr = l.UnixListener.Close()

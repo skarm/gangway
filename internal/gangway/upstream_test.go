@@ -255,6 +255,41 @@ func TestTruncatedResponseIsAnUnreachableDaemon(t *testing.T) {
 	}
 }
 
+// A status is not a complete answer when Docker drops its connection while
+// sending the error body. In particular, an interrupted 404 must not tell the
+// caller that an object is definitely absent or hide the outage at debug level.
+func TestTruncatedErrorResponseIsAnUnreachableDaemon(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var logged strings.Builder
+			socket := startDocker(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Length", "4096")
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, `{"message":"interrupted`)
+				w.(http.Flusher).Flush()
+				panic(http.ErrAbortHandler)
+			}))
+			h := newHandlerWithConfig(t, gangway.Config{
+				DockerSocket: socket,
+				Logger:       slog.New(slog.NewJSONHandler(&logged, nil)),
+			})
+
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/v1.55/images/app/json", nil))
+
+			if rr.Code != http.StatusBadGateway || !strings.Contains(rr.Body.String(), "docker daemon is unavailable") {
+				t.Errorf("interrupted error response = %d %s, want an unavailable daemon", rr.Code, rr.Body.String())
+			}
+			if !strings.Contains(logged.String(), "docker daemon is unreachable") || !strings.Contains(logged.String(), `"level":"WARN"`) {
+				t.Errorf("interrupted response did not report the outage: %s", logged.String())
+			}
+			if strings.Contains(rr.Body.String(), "interrupted") || strings.Contains(logged.String(), "interrupted") {
+				t.Error("Docker error text reached the response or log")
+			}
+		})
+	}
+}
+
 // TestUpstreamTimeouts covers every stage a Docker response can stall at, and
 // asserts the upstream request is cancelled rather than left running.
 func TestUpstreamTimeouts(t *testing.T) {

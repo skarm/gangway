@@ -221,6 +221,25 @@ func TestListenAppliesSocketPermissions(t *testing.T) {
 	}
 }
 
+func TestListenReportsItsPublishedAddress(t *testing.T) {
+	path := filepath.Join(socketDir(t), "proxy.sock")
+	listener, err := gangway.Listen(path, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	address := listener.Addr()
+	if address.Network() != "unix" || address.String() != path {
+		t.Errorf("listener address = %s %q, want unix %q", address.Network(), address.String(), path)
+	}
+	conn, err := net.DialTimeout(address.Network(), address.String(), awaitTimeout)
+	if err != nil {
+		t.Fatalf("dial the listener's published address: %v", err)
+	}
+	_ = conn.Close()
+}
+
 // TestListenRejectsAGroupSocketInAPrivateDirectory keeps the proxy from
 // serving where nothing can reach it. A directory the operator prepared as
 // 0700 contradicts a socket mode that invites the group in, and a proxy that

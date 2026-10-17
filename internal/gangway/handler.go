@@ -91,7 +91,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 		},
 		transport:        transport,
 		maxResponseBytes: cfg.MaxResponseBytes,
-		labelPrefixes:    cfg.LabelPrefixes,
+		labelPrefixes:    prepareLabelPrefixes(cfg.LabelPrefixes),
 		inFlight:         make(chan struct{}, cfg.MaxConcurrent),
 		limiter:          newBucket(float64(cfg.MaxRate), burst, time.Now()),
 		upstreamWarn:     newBucket(1/upstreamWarnInterval.Seconds(), 1, time.Now()),
