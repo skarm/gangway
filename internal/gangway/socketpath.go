@@ -11,14 +11,32 @@ import (
 // maxPathComponents budgets both symlink hops and path depth while resolving.
 const maxPathComponents = 255
 
+// validateSocketPathSyntax checks a socket path without consulting the
+// filesystem. Parent components may contain symlinks or "..".
+func validateSocketPathSyntax(path string) error {
+	if !filepath.IsAbs(path) {
+		return configErrorf("socket path must be absolute: %q", path)
+	}
+	if strings.IndexByte(path, 0) >= 0 {
+		return configErrorf("socket path must not contain NUL: %q", path)
+	}
+	// A trailing separator or dot component always names a directory,
+	// even if it does not exist yet. No Unix socket can be dialed there.
+	switch path[strings.LastIndexByte(path, filepath.Separator)+1:] {
+	case "", ".", "..":
+		return configErrorf("socket path must name a socket, not a directory: %q", path)
+	}
+	return nil
+}
+
 // validatePathSyntax rejects socket paths that cannot be right whatever the
 // filesystem holds. It is the part of ValidatePaths that needs no I/O, so the
 // command line can run it while the answer is still a usage error, before a
 // logger or a socket exists.
 func validatePathSyntax(listenPath, dockerPath string) error {
 	for _, path := range []string{listenPath, dockerPath} {
-		if !filepath.IsAbs(path) {
-			return configErrorf("socket path must be absolute: %q", path)
+		if err := validateSocketPathSyntax(path); err != nil {
+			return err
 		}
 	}
 
@@ -59,6 +77,23 @@ func ValidatePaths(listenPath, dockerPath string) error {
 
 	if listenResolved == dockerResolved {
 		return configErrorf("listen socket and Docker socket must be different paths")
+	}
+	// Neither socket can be a directory containing the other. If the daemon
+	// is not running yet, Listen would otherwise create its socket path as a
+	// directory, or publish a socket in a parent the daemon needs to traverse.
+	separator := string(filepath.Separator)
+	if strings.HasPrefix(listenResolved, dockerResolved+separator) || strings.HasPrefix(dockerResolved, listenResolved+separator) {
+		return configErrorf("neither socket path may contain the other")
+	}
+
+	lockResolved, err := resolvePath(listenPath + lockSuffix)
+	if err != nil {
+		return err
+	}
+	// The lock survives shutdown. Occupying the daemon's path with it would
+	// prevent Docker from starting even after the proxy has stopped.
+	if dockerResolved == lockResolved || strings.HasPrefix(dockerResolved, lockResolved+separator) {
+		return configErrorf("Docker socket path conflicts with the listen socket lock")
 	}
 
 	listenInfo, listenErr := os.Stat(listenPath)

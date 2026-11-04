@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 
@@ -187,6 +188,18 @@ func TestListenRejectsUnsafeFilesAndPermissions(t *testing.T) {
 	}
 }
 
+func TestListenRejectsInvalidPathSyntaxAsConfiguration(t *testing.T) {
+	for _, path := range []string{"relative.sock", "/", filepath.Join(socketDir(t), "proxy\x00.sock")} {
+		listener, err := gangway.Listen(path, 0o600)
+		if listener != nil {
+			_ = listener.Close()
+		}
+		if !errors.As(err, new(*gangway.ConfigError)) {
+			t.Errorf("Listen(%q): error = %v, want ConfigError", path, err)
+		}
+	}
+}
+
 func TestListenAppliesSocketPermissions(t *testing.T) {
 	// A umask that strips every group bit off anything created under it, which
 	// is what makes the directory mode worth asserting instead of assuming.
@@ -269,4 +282,56 @@ func TestListenRejectsAGroupSocketInAPrivateDirectory(t *testing.T) {
 		t.Fatalf("0600 socket rejected: %v", err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
+}
+
+// On Linux without setgid, a socket belongs to the process's primary group,
+// which may differ from the directory's. Its clients then need the directory's
+// other-execute bit, not the execute bit of an unrelated group.
+func TestListenChecksTheActualSocketGroupCanTraverseItsDirectory(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux group inheritance without setgid")
+	}
+	otherGID := os.Getegid() + 1
+	if os.Geteuid() != 0 {
+		groups, err := os.Getgroups()
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherGID = os.Getegid()
+		for _, gid := range groups {
+			if gid != os.Getegid() {
+				otherGID = gid
+				break
+			}
+		}
+		if otherGID == os.Getegid() {
+			t.Skip("requires a second group or root to prepare a directory with another GID")
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+		want bool
+	}{
+		{name: "unrelated group", mode: 0o750, want: false},
+		{name: "other execute", mode: 0o751, want: true},
+		{name: "setgid inheritance", mode: 0o750 | os.ModeSetgid, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := socketDir(t)
+			if err := os.Chown(dir, -1, otherGID); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			listener, err := gangway.Listen(filepath.Join(dir, "proxy.sock"), 0o660)
+			if listener != nil {
+				_ = listener.Close()
+			}
+			if (err == nil) != tc.want {
+				t.Errorf("group socket in directory mode %s: error = %v, want success = %v", tc.mode, err, tc.want)
+			}
+		})
+	}
 }

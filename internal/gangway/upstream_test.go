@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -285,6 +286,79 @@ func TestTruncatedErrorResponseIsAnUnreachableDaemon(t *testing.T) {
 			}
 			if strings.Contains(rr.Body.String(), "interrupted") || strings.Contains(logged.String(), "interrupted") {
 				t.Error("Docker error text reached the response or log")
+			}
+		})
+	}
+}
+
+// An upgraded stream is no longer an HTTP response body. Reading it to EOF can
+// outlive the HTTP client timeout and keep a concurrency slot forever.
+func TestProtocolSwitchCannotHoldAnUpstreamSlot(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/_ping"},
+		{http.MethodHead, "/_ping"},
+		{http.MethodGet, "/v1.55/images/app/json"},
+		{http.MethodGet, "/v1.55/containers/" + testContainerID + "/json"},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			upgraded := make(chan net.Conn, 1)
+			socket := startDocker(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				conn, wire, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				upgraded <- conn
+				if _, err := wire.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: test\r\n\r\n"); err != nil {
+					t.Error(err)
+				}
+				if err := wire.Flush(); err != nil {
+					t.Error(err)
+				}
+			}))
+			h := newHandlerWithConfig(t, gangway.Config{
+				DockerSocket:    socket,
+				MaxConcurrent:   1,
+				UpstreamTimeout: 100 * time.Millisecond,
+			})
+			rr := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				h.ServeHTTP(rr, httptest.NewRequest(tc.method, tc.path, nil))
+			}()
+			var conn net.Conn
+			select {
+			case conn = <-upgraded:
+			case <-timeAfterAwait():
+				t.Fatal("upstream was not contacted")
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			returned := false
+			select {
+			case <-done:
+				returned = true
+			case <-timeAfterAwait():
+				t.Error("protocol switch held the request past the upstream timeout")
+				_ = conn.Close()
+				awaitSignal(t, done, "upgraded response to close")
+			}
+			if rr.Code != http.StatusBadGateway || h.InFlight() != 0 {
+				t.Errorf("protocol switch: status = %d, occupied slots = %d", rr.Code, h.InFlight())
+			}
+			if rr.Header().Get("Upgrade") != "" || rr.Header().Get("Connection") != "" {
+				t.Errorf("protocol switch headers reached the client: %v", rr.Header())
+			}
+			if returned {
+				if err := conn.SetReadDeadline(time.Now().Add(awaitTimeout)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+					t.Errorf("upgraded upstream connection was not closed: %v", err)
+				}
 			}
 		})
 	}

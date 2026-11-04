@@ -68,8 +68,8 @@ func (l *unixListener) Close() error {
 // bind — depends on what is on disk at the time and stays a runtime failure a
 // supervisor should retry.
 func Listen(path string, mode os.FileMode) (net.Listener, error) {
-	if !filepath.IsAbs(path) {
-		return nil, configErrorf("listen socket path must be absolute")
+	if err := validateSocketPathSyntax(path); err != nil {
+		return nil, err
 	}
 	// Everything below reads the socket's directory and lock name off this
 	// path with filepath.Dir and a suffix, which resolve ".." lexically while
@@ -124,7 +124,7 @@ func Listen(path string, mode os.FileMode) (net.Listener, error) {
 		return nil, err
 	}
 
-	listener, info, err := bindAndPublish(dir, path, mode)
+	listener, info, err := bindAndPublish(dir, path, mode, dirInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -210,7 +210,7 @@ func acquireInstanceLock(path string) (*os.File, error) {
 // bindAndPublish binds the socket inside a private directory and publishes it
 // by rename once its mode is set, so the process umask never widens the socket
 // during the window between bind and chmod.
-func bindAndPublish(dir, path string, mode os.FileMode) (*net.UnixListener, os.FileInfo, error) {
+func bindAndPublish(dir, path string, mode os.FileMode, dirInfo os.FileInfo) (*net.UnixListener, os.FileInfo, error) {
 	staging, err := os.MkdirTemp(dir, stagingPrefix)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create private socket directory: %w", err)
@@ -232,6 +232,10 @@ func bindAndPublish(dir, path string, mode os.FileMode) (*net.UnixListener, os.F
 		_ = listener.Close()
 		return nil, nil, fmt.Errorf("inspect created socket: %w", err)
 	}
+	if mode&0o060 != 0 && !socketGroupCanTraverse(dirInfo, info) {
+		_ = listener.Close()
+		return nil, nil, fmt.Errorf("socket group cannot traverse socket directory %q", dir)
+	}
 
 	if err := os.Chmod(staged, mode); err != nil {
 		_ = listener.Close()
@@ -250,6 +254,22 @@ func bindAndPublish(dir, path string, mode os.FileMode) (*net.UnixListener, os.F
 	}
 
 	return listener, info, nil
+}
+
+// socketGroupCanTraverse checks the group the kernel actually assigned, which
+// can differ from the directory's group unless it inherits through setgid.
+func socketGroupCanTraverse(dirInfo, socketInfo os.FileInfo) bool {
+	dirStat, dirOK := dirInfo.Sys().(*syscall.Stat_t)
+	socketStat, socketOK := socketInfo.Sys().(*syscall.Stat_t)
+	if !dirOK || !socketOK {
+		return false
+	}
+
+	traverse := os.FileMode(0o001)
+	if dirStat.Gid == socketStat.Gid {
+		traverse = 0o010
+	}
+	return dirInfo.Mode().Perm()&traverse != 0
 }
 
 // removeStaleSocket clears a socket left behind by a crashed instance, but only

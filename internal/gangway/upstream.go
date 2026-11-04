@@ -54,7 +54,13 @@ func (h *Handler) request(ctx context.Context, method, path string) (*http.Respo
 func (h *Handler) writeUpstreamStatus(w http.ResponseWriter, r *http.Request, resp *http.Response) {
 	// A body that stalls or is cut short mid-drain means the daemon failed to
 	// answer, not that it answered with this status.
-	err := h.drain(resp)
+	// A 101 body is an upgraded stream, which can stay open beyond the HTTP
+	// client timeout. Reject its status without reading it; the caller closes
+	// the stream with the response body.
+	var err error
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		err = h.drain(resp)
+	}
 	if err != nil || r.Context().Err() != nil {
 		h.writeUpstreamUnavailable(w, r, err)
 		return
@@ -94,13 +100,13 @@ func (h *Handler) drain(resp *http.Response) error {
 // a client retrying into a dead daemon from setting the pace of the log.
 func (h *Handler) writeUpstreamUnavailable(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(r.Context().Err(), context.Canceled) {
-		h.log.DebugContext(r.Context(), "docker API request canceled", "error", err)
+		h.log.DebugContext(r.Context(), "docker API request canceled", "error", upstreamErrorForLog(err))
 		return
 	}
 
 	timedOut := isTimeout(err) || errors.Is(r.Context().Err(), context.DeadlineExceeded)
 
-	h.log.WarnContext(r.Context(), "docker daemon is unreachable", "error", err, "timed_out", timedOut)
+	h.log.WarnContext(r.Context(), "docker daemon is unreachable", "error", upstreamErrorForLog(err), "timed_out", timedOut)
 
 	if timedOut {
 		writeError(w, http.StatusGatewayTimeout, bodyTimedOut)

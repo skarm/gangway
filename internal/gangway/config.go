@@ -124,6 +124,9 @@ func (c Config) Validate() error {
 	if c.DockerSocket == "" {
 		return errors.New("docker socket path is required")
 	}
+	if err := validateSocketPathSyntax(c.DockerSocket); err != nil {
+		return err
+	}
 
 	if c.MaxResponseBytes < 1 || c.MaxResponseBytes > maxResponseBytesLimit {
 		return fmt.Errorf("max response bytes must be between 1 and %d", maxResponseBytesLimit)

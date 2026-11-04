@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -311,7 +312,7 @@ func performanceSocketDir(tb testing.TB) string {
 	return dir
 }
 
-func performanceUpstream(tb testing.TB, body []byte) (string, *atomic.Int64) {
+func performanceUpstream(tb testing.TB, body []byte, chunked bool) (string, *atomic.Int64) {
 	tb.Helper()
 	socket := filepath.Join(performanceSocketDir(tb), "docker.sock")
 	listener, err := net.Listen("unix", socket)
@@ -328,7 +329,11 @@ func performanceUpstream(tb testing.TB, body []byte) (string, *atomic.Int64) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			if chunked {
+				w.(http.Flusher).Flush()
+			} else {
+				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			}
 			_, _ = w.Write(body)
 		}),
 		ConnState: func(_ net.Conn, state http.ConnState) {
@@ -443,6 +448,9 @@ func BenchmarkInspectPolicyKeep(b *testing.B) {
 // transport, decoding/filtering/encoding and reading the complete client reply.
 // The mock daemon is in process; no benchmark talks to the real Docker socket.
 func BenchmarkProxy(b *testing.B) {
+	// A large ignored Env value also exercises response buffering without
+	// letting map decoding and sorting hide its cost at the response limit.
+	boundary := performanceContainer(12, 24, (1<<20)-len(performanceContainer(12, 24, 0)))
 	for _, tc := range []struct {
 		name, method, path string
 		body               []byte
@@ -452,13 +460,22 @@ func BenchmarkProxy(b *testing.B) {
 		{"container_large", "GET", "/v1.56/containers/" + strings.Repeat("a", 64) + "/json", performanceContainer(1024, 192, 128<<10)},
 		{"container_prefix64", "GET", "/v1.56/containers/" + strings.Repeat("a", 64) + "/json", performanceContainer(256, 64, 8192)},
 		{"container_dense", "GET", "/v1.56/containers/" + strings.Repeat("a", 64) + "/json", denseLabelsBody(1<<20, "")},
+		{"container_dense_chunked", "GET", "/v1.56/containers/" + strings.Repeat("a", 64) + "/json", denseLabelsBody(1<<20, "")},
+		{"container_boundary", "GET", "/v1.56/containers/" + strings.Repeat("a", 64) + "/json", boundary},
+		{"container_boundary_chunked", "GET", "/v1.56/containers/" + strings.Repeat("a", 64) + "/json", boundary},
 		{"image", "GET", "/v1.56/images/registry.example.com/team/app:v1/json", performanceImage()},
 		{"ping_GET", "GET", pingPath, nil},
 		{"ping_HEAD", "HEAD", pingPath, nil},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			socket, connections := performanceUpstream(b, tc.body)
-			cfg := Config{DockerSocket: socket, Logger: performanceLogger()}
+			socket, connections := performanceUpstream(b, tc.body, strings.HasSuffix(tc.name, "_chunked"))
+			// RunParallel starts GOMAXPROCS workers. Give each one a slot so
+			// this benchmark measures successful requests at every CPU count.
+			cfg := Config{
+				DockerSocket:  socket,
+				Logger:        performanceLogger(),
+				MaxConcurrent: max(DefaultMaxConcurrent, runtime.GOMAXPROCS(0)),
+			}
 			if tc.name == "container_prefix64" {
 				cfg.LabelPrefixes = strings.Split(performancePrefixes(64), ",")
 			}
@@ -473,13 +490,14 @@ func BenchmarkProxy(b *testing.B) {
 				b.Fatal(err)
 			}
 			server := NewServer(h, h.UpstreamTimeout(), performanceLogger())
-			go func() { _ = server.Serve(LimitConnections(listener, 32)) }()
+			go func() { _ = server.Serve(LimitConnections(listener, connectionsPerRequest*cfg.MaxConcurrent)) }()
 			b.Cleanup(func() { _ = server.Close() })
 			transport := &http.Transport{
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 					return (&net.Dialer{}).DialContext(ctx, "unix", proxySocket)
 				},
-				MaxIdleConnsPerHost: 32,
+				MaxIdleConns:        cfg.MaxConcurrent,
+				MaxIdleConnsPerHost: cfg.MaxConcurrent,
 			}
 			b.Cleanup(transport.CloseIdleConnections)
 			client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
@@ -583,6 +601,8 @@ func performanceBackendProcess(t *testing.T, root, output string) {
 		body = performanceContainer(1024, 192, 128<<10)
 	} else if scenario == "dense" {
 		body = denseLabelsBody(1<<20, "")
+	} else if scenario == "boundary" || scenario == "boundary_chunked" {
+		body = performanceContainer(12, 24, (1<<20)-len(performanceContainer(12, 24, 0)))
 	}
 	image := performanceImage()
 	listener, err := net.Listen("unix", filepath.Join(root, "docker.sock"))
@@ -614,7 +634,11 @@ func performanceBackendProcess(t *testing.T, root, output string) {
 			} else if strings.Contains(r.URL.Path, "/images/") {
 				reply = image
 			}
-			w.Header().Set("Content-Length", strconv.Itoa(len(reply)))
+			if scenario == "boundary_chunked" && r.URL.Path != pingPath {
+				w.(http.Flusher).Flush()
+			} else {
+				w.Header().Set("Content-Length", strconv.Itoa(len(reply)))
+			}
 			_, _ = w.Write(reply)
 		}),
 		ConnState: func(_ net.Conn, state http.ConnState) {
@@ -790,9 +814,12 @@ func performanceClientProcess(t *testing.T, root, output string) {
 		t.Fatal("proxy never became ready")
 	}
 	type result struct {
-		Latencies []int64
-		Statuses  map[int]int
-		Errors    int
+		Latencies      []int64
+		Statuses       map[int]int
+		Errors         int
+		DeadlineErrors int
+		CanceledErrors int
+		OtherErrors    int
 	}
 	results := make([]result, clients)
 	start := time.Now()
@@ -833,6 +860,14 @@ func performanceClientProcess(t *testing.T, root, output string) {
 				cancel()
 				if err != nil {
 					res.Errors++
+					switch {
+					case errors.Is(err, context.DeadlineExceeded):
+						res.DeadlineErrors++
+					case errors.Is(err, context.Canceled):
+						res.CanceledErrors++
+					default:
+						res.OtherErrors++
+					}
 				}
 				res.Latencies = append(res.Latencies, time.Since(before).Nanoseconds())
 			}
@@ -842,13 +877,16 @@ func performanceClientProcess(t *testing.T, root, output string) {
 	elapsed := time.Since(start).Seconds()
 	var all []int64
 	statuses := make(map[int]int)
-	errors := 0
+	errorCount, deadlineErrors, canceledErrors, otherErrors := 0, 0, 0, 0
 	for _, res := range results {
 		all = append(all, res.Latencies...)
 		for status, n := range res.Statuses {
 			statuses[status] += n
 		}
-		errors += res.Errors
+		errorCount += res.Errors
+		deadlineErrors += res.DeadlineErrors
+		canceledErrors += res.CanceledErrors
+		otherErrors += res.OtherErrors
 	}
 	if len(all) == 0 {
 		t.Fatal("load produced no requests")
@@ -859,6 +897,7 @@ func performanceClientProcess(t *testing.T, root, output string) {
 		"scenario": scenario, "clients": clients, "seconds": elapsed,
 		"requests": len(all), "requests_per_second": float64(len(all)) / elapsed,
 		"p50_ms": percentile(0.50), "p95_ms": percentile(0.95), "p99_ms": percentile(0.99),
-		"statuses": statuses, "errors": errors,
+		"statuses": statuses, "errors": errorCount,
+		"deadline_errors": deadlineErrors, "canceled_errors": canceledErrors, "other_errors": otherErrors,
 	})
 }

@@ -49,6 +49,19 @@ func TestValidatePathsRejectsAliasesOfTheDockerSocket(t *testing.T) {
 	}
 }
 
+func TestValidatePathsAllowsDistinctSiblingPaths(t *testing.T) {
+	dir := socketDir(t)
+	for _, paths := range [][2]string{
+		{filepath.Join(dir, "proxy.sock"), filepath.Join(dir, "proxy.sock.lock-backup")},
+		{filepath.Join(dir, "proxy.sock"), filepath.Join(dir, "proxy.sock-backup", "docker.sock")},
+		{filepath.Join(dir, "docker.sock-proxy", "proxy.sock"), filepath.Join(dir, "docker.sock")},
+	} {
+		if err := gangway.ValidatePaths(paths[0], paths[1]); err != nil {
+			t.Errorf("distinct sibling paths %q and %q rejected: %v", paths[0], paths[1], err)
+		}
+	}
+}
+
 // TestValidatePathsDetectsHardlink covers the case distinct names cannot catch:
 // two paths that already share one inode.
 func TestValidatePathsDetectsHardlink(t *testing.T) {

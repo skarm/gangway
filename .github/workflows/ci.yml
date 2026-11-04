@@ -13,6 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # Keep checks and release binaries on the same Go as the Docker build stage.
+  GO_VERSION: '1.27.3'
   # A bumped go directive must not make CI fetch a different compiler than the
   # one setup-go installed, and no step may rewrite go.mod to make itself pass.
   GOTOOLCHAIN: local
@@ -34,7 +36,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
           cache: false
 
       - name: Check formatting
@@ -92,7 +94,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
           cache: false
 
       # -shuffle=on catches fixtures leaking between cases, which for a socket
@@ -104,8 +106,22 @@ jobs:
         shell: bash
         run: go tool cover -func=coverage.out | tail -1
 
+      # Check successful requests with different worker counts. Timings on a
+      # shared runner are diagnostic output, not performance thresholds.
+      - name: Smoke test proxy benchmarks
+        run: >-
+          go test -run='^$' -bench='^BenchmarkProxy$'
+          -benchmem -benchtime=100ms -count=1 -cpu=1,8,16
+          ./internal/gangway
+
       - name: Fuzz the request allowlist
         run: go test -run='^$' -fuzz=FuzzClassify -fuzztime=60s ./internal/gangway
+
+      - name: Fuzz the label prefix policy
+        run: go test -run='^$' -fuzz='^FuzzLabelPrefixPolicy$' -fuzztime=60s ./internal/gangway
+
+      - name: Fuzz response buffering
+        run: go test -run='^$' -fuzz='^FuzzReadBuffer$' -fuzztime=60s ./internal/gangway
 
       - name: Upload fuzz failures
         if: failure()
@@ -126,7 +142,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
           cache: false
 
       - name: Build every target twice

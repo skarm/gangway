@@ -36,6 +36,12 @@ func TestConfigDefaultsAndBoundaries(t *testing.T) {
 
 	for name, cfg := range map[string]gangway.Config{
 		"missing socket":       {},
+		"relative socket":      {DockerSocket: "docker.sock"},
+		"directory socket":     {DockerSocket: "/tmp/docker.sock/"},
+		"dot socket":           {DockerSocket: "/tmp/docker.sock/."},
+		"parent socket":        {DockerSocket: "/tmp/docker.sock/.."},
+		"root socket":          {DockerSocket: "/"},
+		"NUL in socket":        {DockerSocket: "/tmp/docker\x00.sock"},
 		"negative bytes":       {DockerSocket: "/unused.sock", MaxResponseBytes: -1},
 		"large bytes":          {DockerSocket: "/unused.sock", MaxResponseBytes: 64<<20 + 1},
 		"negative concurrency": {DockerSocket: "/unused.sock", MaxConcurrent: -1},

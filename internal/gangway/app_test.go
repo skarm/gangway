@@ -73,6 +73,7 @@ func TestParseRejectsOutOfRangeFlags(t *testing.T) {
 		{"--shutdown-timeout=-1s"}, {"--shutdown-timeout=99ms"}, {"--shutdown-timeout=121s"},
 		{"--upstream-timeout=invalid"}, {"unexpected"}, {"--unknown"},
 		{"--docker-socket="},
+		{"--docker-socket=/tmp/docker.sock/"}, {"--docker-socket=/tmp/docker.sock/."}, {"--docker-socket=/tmp/docker.sock/.."},
 		{"--max-response-bytes=0"}, {"--max-response-bytes=-1"}, {"--max-response-bytes=67108865"},
 		{"--max-concurrent=0"}, {"--max-concurrent=-1"}, {"--max-concurrent=4097"},
 		{"--upstream-timeout=0"}, {"--upstream-timeout=1ms"}, {"--upstream-timeout=61s"},
@@ -159,6 +160,9 @@ func TestMainExitsTwoForEveryConfigurationMistake(t *testing.T) {
 		"an unclean listen socket":     {"--listen-socket=" + dir + "/./gangway.sock", "--docker-socket=" + dockerSocket},
 		"a listen socket aliasing it":  {"--listen-socket=" + alias, "--docker-socket=" + dockerSocket},
 		"a docker socket that is not":  {listen, "--docker-socket=" + regularFile},
+		"a trailing socket separator":  {listen, "--docker-socket=" + dockerSocket + "/"},
+		"a trailing dot component":     {listen, "--docker-socket=" + dockerSocket + "/."},
+		"a trailing parent component":  {listen, "--docker-socket=" + dockerSocket + "/.."},
 		"a limit outside its range":    {listen, "--max-concurrent=0"},
 		"an unparseable socket mode":   {listen, "--socket-mode=0777"},
 		"an empty label prefix":        {listen, "--label-prefix=a,,b"},
@@ -317,6 +321,49 @@ func TestRunRejectsInvalidConfigurationWithoutCreatingSocket(t *testing.T) {
 			}
 			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("socket created for invalid configuration: %v", err)
+			}
+		})
+	}
+}
+
+// Listening must not create a directory or lock file where the daemon is
+// expected to publish its socket, even when Docker has not started yet.
+func TestRunKeepsAnAbsentDockerSocketPathUntouched(t *testing.T) {
+	for _, kind := range []string{"lock file", "socket directory", "lock alias", "listen ancestor", "lock ancestor"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := socketDir(t)
+			listenPath := filepath.Join(dir, "proxy.sock")
+			dockerPath := listenPath + ".lock"
+			protectedPath := dockerPath
+			switch kind {
+			case "socket directory":
+				dockerPath = filepath.Join(dir, "docker.sock")
+				protectedPath = dockerPath
+				listenPath = filepath.Join(dockerPath, "proxy.sock")
+			case "lock alias":
+				dockerPath = filepath.Join(dir, "docker.sock")
+				if err := os.Symlink(protectedPath, dockerPath); err != nil {
+					t.Fatal(err)
+				}
+			case "listen ancestor":
+				dockerPath = filepath.Join(listenPath, "docker.sock")
+				protectedPath = listenPath
+			case "lock ancestor":
+				dockerPath = filepath.Join(protectedPath, "docker.sock")
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			opts := gangway.Options{
+				ListenSocket: listenPath,
+				SocketMode:   0o600,
+				Proxy:        gangway.Config{DockerSocket: dockerPath},
+			}
+			if err := gangway.Run(ctx, opts, discardLogger()); !errors.As(err, new(*gangway.ConfigError)) {
+				t.Errorf("overlapping socket paths: error = %v, want ConfigError", err)
+			}
+			if info, err := os.Lstat(protectedPath); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the proxy occupied the Docker socket path: info = %v, error = %v", info, err)
 			}
 		})
 	}

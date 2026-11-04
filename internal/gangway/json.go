@@ -70,28 +70,60 @@ func decodeJSON(r io.Reader, maxBytes, hint int64, dst any) error {
 func decodeJSONBuffer(r io.Reader, maxBytes, hint int64, dst any, buf *bytes.Buffer) error {
 	buf.Reset()
 
-	// Without this, ReadFrom doubles its way up to the response size, copying
-	// everything it has read at every step: a megabyte arrives through eleven
-	// allocations and a megabyte of copying, for a length the daemon already
-	// declared. Grow is a no-op when the pooled buffer is big enough already.
+	// Reserve the declared length once instead of repeatedly growing and
+	// copying the body as it arrives. Grow is a no-op when the pooled buffer
+	// is already big enough. This is only a sizing hint: the limited reader
+	// below still checks the actual response length.
 	if hint > 0 && hint <= maxBytes {
 		buf.Grow(int(hint))
 	}
 
 	// One byte past the limit separates a response at the limit from one over
 	// it without reading any more of an oversized body than that.
-	read, err := buf.ReadFrom(io.LimitReader(r, maxBytes+1))
-	if err != nil {
+	if err := readBuffer(buf, io.LimitReader(r, maxBytes+1)); err != nil {
 		return fmt.Errorf("%w: %w", ErrUpstreamRead, err)
 	}
 
-	if read > maxBytes {
+	if int64(buf.Len()) > maxBytes {
 		return ErrResponseTooLarge
 	}
 
 	// Unmarshal rejects trailing content itself, so a second value in the
 	// response fails here rather than being silently ignored.
 	return json.Unmarshal(buf.Bytes(), dst)
+}
+
+// readBuffer fills the available capacity before growing. Buffer.ReadFrom
+// reserves at least 512 bytes before every read, even when only a few bytes or
+// EOF remain. Near a capacity boundary that can double a large response buffer
+// just to finish reading it. A full buffer needs only a one-byte probe: grow
+// only if the reader actually has more data.
+func readBuffer(buf *bytes.Buffer, r io.Reader) error {
+	if buf.Cap() == 0 {
+		buf.Grow(bytes.MinRead)
+	}
+	var next []byte
+	for {
+		var err error
+		if space := buf.AvailableBuffer(); cap(space) > 0 {
+			var n int
+			n, err = r.Read(space[:cap(space)])
+			_, _ = buf.Write(space[:n])
+		} else {
+			if next == nil {
+				next = make([]byte, 1)
+			}
+			var n int
+			n, err = r.Read(next)
+			_, _ = buf.Write(next[:n])
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 // errorMessage is the only body shape the proxy emits for a failure, and the
