@@ -181,21 +181,25 @@ jobs:
           set -euo pipefail
           for arch in amd64 arm64; do
             bin="dist/1/gangway-linux-${arch}"
-            if readelf -l "${bin}" | grep -q 'INTERP'; then
+            elf_info=$(readelf -l "${bin}")
+            if grep -q 'INTERP' <<< "$elf_info"; then
               echo "${bin} requests a dynamic loader, which scratch does not have" >&2
               readelf -l "${bin}" | grep -B2 -A2 'INTERP' >&2
               exit 1
             fi
-            if readelf -d "${bin}" 2> /dev/null | grep -q 'NEEDED'; then
+            elf_info=$(readelf -d "${bin}" 2> /dev/null)
+            if grep -q 'NEEDED' <<< "$elf_info"; then
               echo "${bin} depends on shared libraries, which scratch does not have" >&2
               exit 1
             fi
-            if ! readelf -h "${bin}" | grep -qE 'Type:[[:space:]]+EXEC'; then
+            elf_info=$(readelf -h "${bin}")
+            if ! grep -qE 'Type:[[:space:]]+EXEC' <<< "$elf_info"; then
               echo "${bin} is not a static executable:" >&2
               readelf -h "${bin}" | grep 'Type:' >&2
               exit 1
             fi
-            if readelf -S "${bin}" | grep -q '\.symtab'; then
+            elf_info=$(readelf -S "${bin}")
+            if grep -q '\.symtab' <<< "$elf_info"; then
               echo "${bin} still carries a symbol table; -ldflags=-s -w was lost" >&2
               exit 1
             fi
@@ -320,15 +324,18 @@ jobs:
           cid=$(docker create gangway:ci)
           docker cp "${cid}:/gangway" /tmp/shipped/gangway
           docker rm -f "${cid}" > /dev/null
-          if readelf -l /tmp/shipped/gangway | grep -q 'INTERP'; then
+          elf_info=$(readelf -l /tmp/shipped/gangway)
+          if grep -q 'INTERP' <<< "$elf_info"; then
             echo 'the shipped binary requests a dynamic loader that scratch lacks' >&2
             exit 1
           fi
-          if readelf -d /tmp/shipped/gangway 2> /dev/null | grep -q 'NEEDED'; then
+          elf_info=$(readelf -d /tmp/shipped/gangway 2> /dev/null)
+          if grep -q 'NEEDED' <<< "$elf_info"; then
             echo 'the shipped binary depends on shared libraries' >&2
             exit 1
           fi
-          readelf -h /tmp/shipped/gangway | grep -qE 'Type:[[:space:]]+EXEC'
+          elf_info=$(readelf -h /tmp/shipped/gangway)
+          grep -qE 'Type:[[:space:]]+EXEC' <<< "$elf_info"
           sha256sum /tmp/shipped/gangway
 
       # Both builds run against the base image this job already pulled, so a

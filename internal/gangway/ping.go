@@ -18,7 +18,7 @@ func (h *Handler) handlePing(w http.ResponseWriter, r *http.Request, path string
 		h.writeUpstreamUnavailable(w, r, err)
 		return
 	}
-	defer resp.Body.Close()
+	defer h.closeUpstreamBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
 		h.writeUpstreamStatus(w, r, resp)

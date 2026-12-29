@@ -20,25 +20,42 @@ const burstSeconds = 4
 // this bounds what it can ask Docker to do over time.
 type bucket struct {
 	mu       sync.Mutex
-	tokens   float64
-	capacity float64
-	rate     float64
+	credit   int64
+	capacity int64
+	cost     int64
+	rate     int64
 	last     time.Time
 }
 
-// newBucket returns a bucket refilling at rate tokens per second and holding
-// capacity of them. A non-positive rate returns nil, which callers read as "no
-// limit".
-func newBucket(rate, capacity float64, now time.Time) *bucket {
+// newBucket returns a bucket refilling at rate tokens per period. A
+// non-positive rate disables the limit. Each elapsed nanosecond adds rate
+// units of credit, so partial refills never round away a token at a boundary.
+func newBucket(rate, capacity int, period time.Duration, now time.Time) *bucket {
 	if rate <= 0 {
 		return nil
 	}
 
-	if capacity < 1 {
-		capacity = 1
-	}
+	// At the maximum request rate the burst costs 400,000 * 1e9 units.
+	// The longer warning period only ever holds a single token.
+	cost := int64(period)
+	limit := int64(max(1, capacity)) * cost
+	return &bucket{credit: limit, capacity: limit, cost: cost, rate: int64(rate), last: now}
+}
 
-	return &bucket{tokens: capacity, capacity: capacity, rate: rate, last: now}
+// refill updates the credit as of now with the lock held.
+func (b *bucket) refill(now time.Time) {
+	elapsed := int64(now.Sub(b.last))
+	if elapsed <= 0 {
+		return
+	}
+	b.last = now
+	// Check before multiplying: a long idle interval at a high rate can
+	// overflow int64 even though the bucket itself always fits.
+	if elapsed > (b.capacity-b.credit)/b.rate {
+		b.credit = b.capacity
+		return
+	}
+	b.credit += elapsed * b.rate
 }
 
 // allow takes one token if the bucket has one, and never blocks: a request that
@@ -52,18 +69,12 @@ func (b *bucket) allow(now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	// A clock that went backwards must not mint tokens; it costs the caller at
-	// most one refill interval.
-	if elapsed := now.Sub(b.last); elapsed > 0 {
-		b.last = now
-		b.tokens = min(b.capacity, b.tokens+elapsed.Seconds()*b.rate)
-	}
+	b.refill(now)
 
-	if b.tokens < 1 {
+	if b.credit < b.cost {
 		return false
 	}
 
-	b.tokens--
-
+	b.credit -= b.cost
 	return true
 }

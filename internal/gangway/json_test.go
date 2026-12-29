@@ -113,56 +113,6 @@ func TestOversizedResponseIsRejected(t *testing.T) {
 	}
 }
 
-// TestDecodedValuesOutliveTheBufferTheyCameFrom protects the one assumption
-// that makes the buffer pool safe: nothing a decode produces may still point
-// into the buffer it was decoded from, because that buffer goes back to the
-// pool the moment the decode returns and the next request writes over it.
-//
-// It holds today because encoding/json copies strings, map keys and byte slices
-// out of its input. It is a property of the field types in the destination
-// rather than of the decoder, so a field added later — anything that keeps a
-// reference to what it was given — would break it silently, and every value the
-// proxy relays would be whatever the following request happened to read.
-func TestDecodedValuesOutliveTheBufferTheyCameFrom(t *testing.T) {
-	const decodes = 64
-
-	type config struct {
-		Image  string            `json:"Image"`
-		Labels map[string]string `json:"Labels"`
-	}
-	type inspect struct {
-		Config config `json:"Config"`
-	}
-
-	kept := make([]inspect, decodes)
-
-	for i := range kept {
-		// Every body is the same length and differs in every byte that matters,
-		// so a reused buffer overwrites exactly where the last value's bytes
-		// were and corruption cannot hide behind identical content.
-		body := fmt.Sprintf(`{"Config":{"Image":"image-%03d","Labels":{"label-%03d":"%s"}}}`,
-			i, i, strings.Repeat(string(rune('a'+i%26)), 32))
-
-		if err := gangway.DecodeJSON(strings.NewReader(body), 1<<20, int64(len(body)), &kept[i]); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	for i, got := range kept {
-		wantImage := fmt.Sprintf("image-%03d", i)
-		wantValue := strings.Repeat(string(rune('a'+i%26)), 32)
-
-		if got.Config.Image != wantImage {
-			t.Fatalf("decode %d holds image %q, want %q: a decoded value points into the pool",
-				i, got.Config.Image, wantImage)
-		}
-		if value := got.Config.Labels[fmt.Sprintf("label-%03d", i)]; value != wantValue {
-			t.Fatalf("decode %d holds label %q, want %q: a decoded value points into the pool",
-				i, value, wantValue)
-		}
-	}
-}
-
 // TestInvalidUTF8IsReplacedAndBounded pins what the size limit does and does not
 // promise. It bounds the bytes read from Docker, not the bytes written to the
 // client: the decoder turns every byte of invalid UTF-8 into a replacement

@@ -50,23 +50,18 @@ var ErrResponseTooLarge = errors.New("docker response exceeds configured limit")
 // and different faults to an operator.
 var ErrUpstreamRead = errors.New("docker response could not be read")
 
-// decodeJSON decodes exactly one JSON value from at most maxBytes of r. Reading
+// decodeJSONBuffer decodes exactly one JSON value from at most maxBytes of r. Reading
 // past the limit is an error rather than a truncation, so an oversized response
 // can never be accepted as a shorter valid one.
+//
+// The caller can reuse buf for the reply because Unmarshal copies the decoded
+// strings and map keys out of it.
 //
 // hint is the length the response declared, or a non-positive number when it
 // declared none. It sizes the read buffer and decides nothing else: a response
 // over the limit is refused whatever it claimed, so the hint is ignored past
 // that point, and a declared length that lies about being large costs no more
 // than a response at the limit — which is what the process is sized for anyway.
-func decodeJSON(r io.Reader, maxBytes, hint int64, dst any) error {
-	buf := getBuffer()
-	defer putBuffer(buf)
-	return decodeJSONBuffer(r, maxBytes, hint, dst, buf)
-}
-
-// decodeJSONBuffer leaves the scratch buffer with its caller so an inspect can
-// reuse it for the reply. Unmarshal copies the strings and map keys out of it.
 func decodeJSONBuffer(r io.Reader, maxBytes, hint int64, dst any, buf *bytes.Buffer) error {
 	buf.Reset()
 
@@ -126,8 +121,7 @@ func readBuffer(buf *bytes.Buffer, r io.Reader) error {
 	}
 }
 
-// errorMessage is the only body shape the proxy emits for a failure, and the
-// only field it relays from a Docker failure.
+// errorMessage contains only a fixed message chosen by the proxy.
 type errorMessage struct {
 	Message string `json:"message"`
 }
@@ -166,12 +160,6 @@ func encodeJSON(w io.Writer, value any) error {
 // writeError sends one of the pre-encoded failure bodies above.
 func writeError(w http.ResponseWriter, status int, body []byte) {
 	writeBody(w, status, body)
-}
-
-func writeJSON(w http.ResponseWriter, status int, value any) {
-	buf := getBuffer()
-	defer putBuffer(buf)
-	writeJSONBuffer(w, status, value, buf)
 }
 
 func writeJSONBuffer(w http.ResponseWriter, status int, value any, buf *bytes.Buffer) {

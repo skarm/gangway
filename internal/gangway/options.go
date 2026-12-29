@@ -26,10 +26,7 @@ const (
 	defaultLogLevel = "info"
 )
 
-// logLevels are the accepted --log-level values. Everything a request can
-// produce is a debug record, so info reports only that the service started and
-// stopped, and debug is what an operator turns on to see rejections and
-// upstream failures.
+// logLevels are the accepted --log-level values.
 var logLevels = map[string]slog.Level{
 	"debug": slog.LevelDebug,
 	"info":  slog.LevelInfo,
@@ -105,10 +102,6 @@ func Parse(args []string, output io.Writer) (Options, error) {
 
 	opts.LogLevel = level
 
-	if opts.ShutdownTimeout != 0 && (opts.ShutdownTimeout < minShutdownTimeout || opts.ShutdownTimeout > maxShutdownTimeout) {
-		return Options{}, fmt.Errorf("shutdown-timeout must be between %s and %s, or 0 for automatic", minShutdownTimeout, maxShutdownTimeout)
-	}
-
 	if opts.Peers.UIDs, err = parseIDList("allow-uid", allowUID); err != nil {
 		return Options{}, err
 	}
@@ -116,13 +109,8 @@ func Parse(args []string, output io.Writer) (Options, error) {
 	if opts.Peers.GIDs, err = parseIDList("allow-gid", allowGID); err != nil {
 		return Options{}, err
 	}
-	// A policy that cannot be enforced here would otherwise be accepted and
-	// silently do nothing, which is the one outcome an access check must not
-	// have. The proxy targets Linux; this only fires when it is run elsewhere.
-	if !opts.Peers.Empty() {
-		if err := supportPeerCredentials(); err != nil {
-			return Options{}, err
-		}
+	if err := opts.validateServerOptions(); err != nil {
+		return Options{}, err
 	}
 
 	if opts.Proxy.LabelPrefixes, err = splitList("label-prefix", labelPrefixes); err != nil {
@@ -143,6 +131,26 @@ func Parse(args []string, output io.Writer) (Options, error) {
 	}
 
 	return opts, nil
+}
+
+// Both Parse and direct callers of Run must fail before creating a socket or lock.
+func (opts Options) validateServerOptions() error {
+	if opts.ShutdownTimeout != 0 && (opts.ShutdownTimeout < minShutdownTimeout || opts.ShutdownTimeout > maxShutdownTimeout) {
+		return configErrorf("shutdown-timeout must be between %s and %s, or 0 for automatic", minShutdownTimeout, maxShutdownTimeout)
+	}
+
+	if !opts.Peers.Empty() {
+		if err := supportPeerCredentials(); err != nil {
+			return configErrorf("authorize socket peers: %w", err)
+		}
+	}
+	// A probe may reach an existing socket through a different mount.
+	// Only the process publishing the socket needs room for staging.
+	if opts.Healthcheck {
+		return validateListenPath(opts.ListenSocket)
+	}
+
+	return validateListenOptions(opts.ListenSocket, opts.SocketMode)
 }
 
 // parseIDList reads a comma-separated list of numeric user or group IDs. An

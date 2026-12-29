@@ -218,7 +218,7 @@ func FuzzClassify(f *testing.F) {
 			upstream.URL.RequestURI() != path {
 			t.Fatalf("allowed target changes meaning when forwarded: %q -> %#v", path, upstream.URL)
 		}
-		if method != http.MethodGet && !(method == http.MethodHead && path == "/_ping") {
+		if method != http.MethodGet && (method != http.MethodHead || path != "/_ping") {
 			t.Fatalf("allowed method = %q, path = %q", method, path)
 		}
 	})

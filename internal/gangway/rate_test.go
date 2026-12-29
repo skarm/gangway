@@ -39,18 +39,18 @@ func drain(t *testing.T, b *gangway.Bucket, now time.Time) int {
 func TestBucketHoldsExactlyItsCapacity(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
-		rate     float64
-		capacity float64
+		rate     int
+		capacity int
 		want     int
 	}{
 		{name: "four seconds at one a second", rate: 1, capacity: 4, want: 4},
 		{name: "the shipped default", rate: 50, capacity: 50 * gangway.BurstSeconds, want: 200},
 		// A capacity under one token would refuse every request, so it is
 		// raised to a single token rather than making the limit a stop.
-		{name: "less than one token", rate: 10, capacity: 0.5, want: 1},
+		{name: "less than one token", rate: 10, capacity: 0, want: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := gangway.NewBucket(tc.rate, tc.capacity, origin)
+			b := gangway.NewBucket(tc.rate, tc.capacity, time.Second, origin)
 
 			if got := drain(t, b, origin); got != tc.want {
 				t.Errorf("bucket allowed %d requests at once, want %d", got, tc.want)
@@ -65,10 +65,10 @@ func TestBucketHoldsExactlyItsCapacity(t *testing.T) {
 func TestBucketRefillsAtTheConfiguredRate(t *testing.T) {
 	const rate = 4 // one token every 250ms
 
-	b := gangway.NewBucket(rate, 8, origin)
+	b := gangway.NewBucket(rate, 8, time.Second, origin)
 	drain(t, b, origin)
 
-	interval := time.Duration(float64(time.Second) / rate)
+	const interval = time.Second / rate
 
 	if b.Allow(origin.Add(interval - time.Nanosecond)) {
 		t.Errorf("a token appeared %s early", time.Nanosecond)
@@ -89,11 +89,54 @@ func TestBucketRefillsAtTheConfiguredRate(t *testing.T) {
 	}
 }
 
+func TestBucketRefillIsIndependentOfRefusedAttempts(t *testing.T) {
+	for _, period := range []time.Duration{time.Second, gangway.UpstreamWarnInterval} {
+		t.Run(period.String(), func(t *testing.T) {
+			b := gangway.NewBucket(1, 1, period, origin)
+			drain(t, b, origin)
+			for i := 1; i < 10; i++ {
+				if b.Allow(origin.Add(time.Duration(i) * period / 10)) {
+					t.Fatalf("early token at step %d", i)
+				}
+			}
+			if got := drain(t, b, origin.Add(period)); got != 1 {
+				t.Fatalf("tokens after %s = %d, want 1", period, got)
+			}
+		})
+	}
+}
+
+func TestBucketAtMaximumRateAfterLongIdle(t *testing.T) {
+	const rate = 100_000
+	b := gangway.NewBucket(rate, 2, time.Second, origin)
+	drain(t, b, origin)
+	now := origin.Add(time.Duration(math.MaxInt64))
+	if got := drain(t, b, now); got != 2 {
+		t.Fatalf("tokens after long idle = %d, want 2", got)
+	}
+	const interval = time.Second / rate
+	if b.Allow(now.Add(interval-time.Nanosecond)) || !b.Allow(now.Add(interval)) {
+		t.Fatalf("expected the first token exactly at %s", interval)
+	}
+}
+
+func TestBucketPreservesFractionalCredit(t *testing.T) {
+	b := gangway.NewBucket(3, 3, time.Second, origin)
+	drain(t, b, origin)
+	for i := 1; i <= 3; i++ {
+		// Round each deadline up to the first whole nanosecond.
+		deadline := origin.Add((time.Duration(i)*time.Second + 2) / 3)
+		if b.Allow(deadline.Add(-time.Nanosecond)) || !b.Allow(deadline) {
+			t.Fatalf("token %d was not available precisely at %s", i, deadline.Sub(origin))
+		}
+	}
+}
+
 // TestBucketCapsWhatIdleTimeCanAccumulate keeps the limit from turning into a
 // quota: a proxy that has been quiet all day must not be able to hand a client
 // a day's worth of Docker requests at once.
 func TestBucketCapsWhatIdleTimeCanAccumulate(t *testing.T) {
-	b := gangway.NewBucket(50, 50*gangway.BurstSeconds, origin)
+	b := gangway.NewBucket(50, 50*gangway.BurstSeconds, time.Second, origin)
 	drain(t, b, origin)
 
 	if got := drain(t, b, origin.Add(24*time.Hour)); got != 50*gangway.BurstSeconds {
@@ -106,15 +149,15 @@ func TestBucketCapsWhatIdleTimeCanAccumulate(t *testing.T) {
 // under a running proxy. The bucket may not refill from a negative interval,
 // and may not lose the refill it was owed either.
 func TestBucketMintsNothingWhenTheClockGoesBackwards(t *testing.T) {
-	b := gangway.NewBucket(1, 4, origin)
+	b := gangway.NewBucket(1, 4, time.Second, origin)
 	drain(t, b, origin)
 
 	if b.Allow(origin.Add(-time.Hour)) {
 		t.Error("an hour backwards produced a token")
 	}
 
-	if got := b.Tokens(origin); got != 0 {
-		t.Errorf("bucket holds %v tokens after the clock went backwards, want 0", got)
+	if b.Allow(origin.Add(time.Second - time.Nanosecond)) {
+		t.Error("a backwards step made a token available too soon")
 	}
 
 	if !b.Allow(origin.Add(time.Second)) {
@@ -125,8 +168,8 @@ func TestBucketMintsNothingWhenTheClockGoesBackwards(t *testing.T) {
 // TestBucketWithoutARateIsUnlimited records how "no limit" is represented: an
 // absent bucket that admits everything, rather than one with a huge capacity.
 func TestBucketWithoutARateIsUnlimited(t *testing.T) {
-	for _, rate := range []float64{0, -1} {
-		b := gangway.NewBucket(rate, 4, origin)
+	for _, rate := range []int{0, -1} {
+		b := gangway.NewBucket(rate, 4, time.Second, origin)
 
 		if !b.Unlimited() {
 			t.Errorf("rate %v built a limiter", rate)
@@ -217,12 +260,16 @@ func TestRefusedRequestsDoNotSpendRateTokens(t *testing.T) {
 	done := make(chan struct{})
 
 	var calls atomic.Int64
-	socket := startDocker(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	socket := startDocker(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 
 		if held.CompareAndSwap(false, true) {
 			close(holding)
-			<-release
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
 		}
 
 		w.WriteHeader(http.StatusOK)

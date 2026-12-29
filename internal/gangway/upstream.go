@@ -38,6 +38,14 @@ func (h *Handler) request(ctx context.Context, method, path string) (*http.Respo
 	return h.client.Do(req)
 }
 
+// The response may already be committed when Close runs. Keep cleanup
+// diagnostics separate from the status and omit any daemon-supplied text.
+func (h *Handler) closeUpstreamBody(body io.Closer) {
+	if err := body.Close(); err != nil {
+		h.log.Debug("failed to close Docker response body", "error", upstreamErrorForLog(err))
+	}
+}
+
 // writeUpstreamStatus relays a Docker failure as a status code and nothing else.
 // The body Docker sent is drained and discarded rather than parsed: its
 // "message" is the last remaining channel through which the daemon's own text

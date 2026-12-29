@@ -55,27 +55,37 @@ func awaitRecord(t *testing.T, records <-chan string, want string) {
 func TestPeerCredentialsReportTheConnectingProcess(t *testing.T) {
 	listener := startListener(t)
 
-	accepted := make(chan net.Conn, 1)
+	accepted := make(chan net.Conn)
+	ctx := t.Context()
 	go func() {
 		conn, err := listener.Accept()
 		if err != nil {
 			close(accepted)
 			return
 		}
-		accepted <- conn
+		select {
+		case accepted <- conn:
+		case <-ctx.Done():
+			_ = conn.Close()
+		}
 	}()
 
-	client, err := net.Dial("unix", listener.Addr().String())
+	client, err := net.DialTimeout("unix", listener.Addr().String(), awaitTimeout)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
+	defer closeForTest(t, client)
 
-	conn, ok := <-accepted
-	if !ok {
-		t.Fatal("accept failed")
+	var conn net.Conn
+	select {
+	case conn = <-accepted:
+		if conn == nil {
+			t.Fatal("accept failed")
+		}
+	case <-time.After(awaitTimeout):
+		t.Fatal("timed out accepting client")
 	}
-	defer conn.Close()
+	defer closeForTest(t, conn)
 
 	pid, uid, gid, err := gangway.PeerCredentialsOf(conn)
 	if err != nil {
@@ -113,7 +123,7 @@ func TestAuthorizedListenerServesTheProxysOwnUser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer closeForTest(t, resp.Body)
 
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("status = %d, want 204", resp.StatusCode)
@@ -153,7 +163,7 @@ func TestAuthorizedListenerRejectsAnUnlistedPeer(t *testing.T) {
 
 	resp, err := unixClient(t, listener.Addr().String()).Get("http://proxy/")
 	if err == nil {
-		defer resp.Body.Close()
+		defer closeForTest(t, resp.Body)
 		t.Fatalf("an unlisted peer was served: status %d", resp.StatusCode)
 	}
 
@@ -178,6 +188,10 @@ func TestAuthorizedListenerServesAnAllowedPeerAfterARejection(t *testing.T) {
 
 	unidentifiable, peer := net.Pipe()
 	t.Cleanup(func() { _ = peer.Close() })
+	t.Cleanup(func() { _ = unidentifiable.Close() })
+	if err := peer.SetReadDeadline(time.Now().Add(awaitTimeout)); err != nil {
+		t.Fatal(err)
+	}
 
 	queued := make(chan net.Conn, 1)
 	queued <- unidentifiable
@@ -201,17 +215,15 @@ func TestAuthorizedListenerServesAnAllowedPeerAfterARejection(t *testing.T) {
 
 	// The far end of a closed pipe reports it, which is how a test sees that
 	// the connection was dropped rather than handed to the server.
-	if _, err := peer.Read(make([]byte, 1)); err == nil {
-		t.Error("the rejected connection is still open")
-	} else if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
-		t.Errorf("read from the rejected connection: %v", err)
+	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Errorf("read from the rejected connection: got %v, want EOF", err)
 	}
 
 	resp, err := unixClient(t, listener.Addr().String()).Get("http://proxy/")
 	if err != nil {
 		t.Fatalf("an allowed peer was refused after a rejection: %v", err)
 	}
-	defer resp.Body.Close()
+	defer closeForTest(t, resp.Body)
 
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("status = %d, want 204", resp.StatusCode)

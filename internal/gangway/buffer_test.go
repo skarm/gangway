@@ -94,3 +94,29 @@ func FuzzReadBuffer(f *testing.F) {
 		}
 	})
 }
+
+// Both inspect handlers may reuse the input buffer before writing the reply.
+// Overwrite it directly so the test never depends on sync.Pool returning it.
+func TestDecodedValuesOutliveTheBufferTheyCameFrom(t *testing.T) {
+	var buf bytes.Buffer
+	decode := func(body string, dst any) {
+		t.Helper()
+		size := int64(len(body))
+		if err := decodeJSONBuffer(strings.NewReader(body), size, size, dst, &buf); err != nil {
+			t.Fatal(err)
+		}
+		clear(buf.Bytes())
+	}
+
+	var container containerInspect
+	decode(`{"Config":{"Image":"app","Labels":{"team":"infra"}}}`, &container)
+	if c := container.Config; c == nil || c.Image != "app" || c.Labels["team"] != "infra" {
+		t.Fatalf("container fields after buffer reuse = %+v", c)
+	}
+
+	var image imageInspect
+	decode(`{"Id":"id","RepoDigests":["app@digest"]}`, &image)
+	if image.ID != "id" || len(image.RepoDigests) != 1 || image.RepoDigests[0] != "app@digest" {
+		t.Fatalf("image fields after buffer reuse = %+v", image)
+	}
+}

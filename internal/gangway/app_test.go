@@ -158,6 +158,7 @@ func TestMainExitsTwoForEveryConfigurationMistake(t *testing.T) {
 		"a relative docker socket":     {"--docker-socket=docker.sock"},
 		"one path spelled for both":    {"--listen-socket=" + dockerSocket, "--docker-socket=" + dockerSocket},
 		"an unclean listen socket":     {"--listen-socket=" + dir + "/./gangway.sock", "--docker-socket=" + dockerSocket},
+		"unclean healthcheck socket":   {"--healthcheck", "--listen-socket=" + dir + "/./gangway.sock"},
 		"a listen socket aliasing it":  {"--listen-socket=" + alias, "--docker-socket=" + dockerSocket},
 		"a docker socket that is not":  {listen, "--docker-socket=" + regularFile},
 		"a trailing socket separator":  {listen, "--docker-socket=" + dockerSocket + "/"},
@@ -237,12 +238,9 @@ func TestRunDrainsActiveRequestOnCancellation(t *testing.T) {
 	go func() {
 		resp, err := client.Get("http://docker/_ping")
 		if err == nil {
-			defer resp.Body.Close()
 			body, readErr := io.ReadAll(resp.Body)
-			switch {
-			case readErr != nil:
-				err = readErr
-			case resp.StatusCode != http.StatusOK || string(body) != "OK":
+			err = errors.Join(readErr, resp.Body.Close())
+			if err == nil && (resp.StatusCode != http.StatusOK || string(body) != "OK") {
 				err = errors.New("active request did not receive a complete successful response")
 			}
 		}
@@ -303,6 +301,53 @@ func TestServeForcesCloseAfterShutdownDeadline(t *testing.T) {
 	_ = awaitError(t, requestDone, "closed client request")
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("listen socket remains after shutdown: %v", err)
+	}
+}
+
+func TestRunWithDefaultLogger(t *testing.T) {
+	dir := socketDir(t)
+	opts := gangway.Options{
+		ListenSocket: filepath.Join(dir, "proxy.sock"),
+		SocketMode:   0o600,
+		Proxy:        gangway.Config{DockerSocket: filepath.Join(dir, "docker.sock")},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := gangway.Run(ctx, opts, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(opts.ListenSocket); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("socket remains after Run: %v", err)
+	}
+}
+
+func TestRunChecksServerOptionsBeforeListening(t *testing.T) {
+	for _, name := range []string{"shutdown timeout", "unsupported peer policy"} {
+		t.Run(name, func(t *testing.T) {
+			dir := socketDir(t)
+			opts := gangway.Options{
+				ListenSocket: filepath.Join(dir, "proxy.sock"),
+				SocketMode:   0o600,
+				Proxy:        gangway.Config{DockerSocket: filepath.Join(dir, "docker.sock")},
+			}
+			switch name {
+			case "shutdown timeout":
+				opts.ShutdownTimeout = time.Millisecond
+			case "unsupported peer policy":
+				if gangway.PeerCredentialsSupported() {
+					t.Skip("this platform can enforce a peer policy")
+				}
+				opts.Peers.UIDs = []uint32{1000}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if err := gangway.Run(ctx, opts, discardLogger()); !errors.As(err, new(*gangway.ConfigError)) {
+				t.Errorf("Run error = %v, want ConfigError", err)
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Errorf("directory after rejected options = %v, error = %v", entries, err)
+			}
+		})
 	}
 }
 

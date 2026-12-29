@@ -12,9 +12,9 @@ services:
     command:
       - --docker-socket=/run/docker-host/docker.sock
     environment:
-      # Set above the worst case below with room for the garbage a saturated
+      # Set above the estimate below with room for the garbage a saturated
       # decode produces, so saturation shows up as GC pressure rather than an
-      # OOM kill. It cannot substitute for that bound: the collector cannot
+      # OOM kill. It cannot substitute for sizing the process: the collector cannot
       # reclaim a response a request is still decoding.
       GOMEMLIMIT: 448MiB
     volumes:
@@ -36,8 +36,8 @@ services:
     stop_grace_period: 70s
     pids_limit: 128
     cpus: 2.0
-    # Worst case in flight is --max-concurrent (8) responses at
-    # --max-response-bytes (1 MiB), and each costs up to sixteen times the JSON
+    # The response memory estimate covers --max-concurrent (8) responses at
+    # --max-response-bytes (1 MiB), and each is budgeted at sixteen times the JSON
     # it came from once decoded: 128 MiB of live heap, which GOMEMLIMIT above
     # leaves the collector room over. Raising either flag raises that
     # proportionally, and needs both limits raised with it; the proxy logs

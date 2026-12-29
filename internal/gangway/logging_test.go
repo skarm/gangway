@@ -49,8 +49,8 @@ func TestCommandKeepsMalformedDockerBytesOutOfLogs(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				defer conn.Close()
 				defer close(upstreamClosed)
+				defer closeForTest(t, conn)
 				if _, err := response.WriteString(wire); err != nil {
 					t.Error(err)
 				}

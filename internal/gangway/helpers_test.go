@@ -17,6 +17,13 @@ import (
 	"github.com/skarm/gangway/internal/gangway"
 )
 
+func closeForTest(t *testing.T, c io.Closer) {
+	t.Helper()
+	if err := c.Close(); err != nil {
+		t.Errorf("close %T: %v", c, err)
+	}
+}
+
 // awaitTimeout bounds every wait in these tests, so a lost signal fails the
 // test instead of hanging the run.
 const awaitTimeout = 3 * time.Second

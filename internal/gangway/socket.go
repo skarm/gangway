@@ -3,6 +3,7 @@ package gangway
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,9 +17,9 @@ const (
 	// is deliberately left on disk after shutdown: removing it would let two
 	// processes lock different inodes under the same name during a restart.
 	lockSuffix = ".lock"
-	// stagingPrefix names the private directory a socket is bound in before it
-	// is published under its final name.
-	stagingPrefix = ".gangway-"
+	// Go 1.27 MkdirTemp appends a decimal uint32. Reserve all ten
+	// digits so startup does not depend on the randomly chosen name.
+	maxListenDirBytes = maxSocketPathBytes - len("/1234567890/s")
 	// socketDirMode keeps the socket directory traversable by its group, which
 	// the 0660 socket mode relies on, and writable by nobody else.
 	socketDirMode = 0o750
@@ -58,30 +59,47 @@ func (l *unixListener) Close() error {
 	return l.closeErr
 }
 
-// Listen publishes a Unix socket at path with the given mode, refusing to run
-// alongside another instance or to disturb a file it did not create. mode must
-// be 0600 or 0660; anything wider would hand out the Docker API more freely
-// than the proxy's own access to it.
-//
-// The three checks below decide the path and the mode as written, so they are
-// ConfigErrors and exit 2. Everything after them — the directory, the lock, the
-// bind — depends on what is on disk at the time and stays a runtime failure a
-// supervisor should retry.
-func Listen(path string, mode os.FileMode) (net.Listener, error) {
+func validateListenPath(path string) error {
 	if err := validateSocketPathSyntax(path); err != nil {
-		return nil, err
+		return err
 	}
-	// Everything below reads the socket's directory and lock name off this
+	// Listen reads the socket's directory and lock name off this
 	// path with filepath.Dir and a suffix, which resolve ".." lexically while
 	// the kernel resolves it after the symlink before it. Requiring a clean
 	// path keeps the two from naming different directories, rather than
 	// checking one and binding in the other.
 	if filepath.Clean(path) != path {
-		return nil, configErrorf(`listen socket path must be clean, without "..", "." or repeated separators: %q`, path)
+		return configErrorf(`listen socket path must be clean, without "..", "." or repeated separators: %q`, path)
+	}
+	return nil
+}
+
+func validateListenOptions(path string, mode os.FileMode) error {
+	if err := validateListenPath(path); err != nil {
+		return err
+	}
+
+	if len(filepath.Dir(path)) > maxListenDirBytes {
+		return configErrorf("listen socket directory exceeds %d bytes for temporary bind: %q", maxListenDirBytes, path)
 	}
 
 	if mode != 0o600 && mode != 0o660 {
-		return nil, configErrorf("socket permissions must be 0600 or 0660")
+		return configErrorf("socket permissions must be 0600 or 0660")
+	}
+	return nil
+}
+
+// Listen publishes a Unix socket at path with the given mode, refusing to run
+// alongside another instance or to disturb a file it did not create. mode must
+// be 0600 or 0660; anything wider would hand out the Docker API more freely
+// than the proxy's own access to it.
+func Listen(path string, mode os.FileMode) (net.Listener, error) {
+	return listen(path, mode, slog.Default())
+}
+
+func listen(path string, mode os.FileMode, log *slog.Logger) (net.Listener, error) {
+	if err := validateListenOptions(path, mode); err != nil {
+		return nil, err
 	}
 
 	dir := filepath.Dir(path)
@@ -124,7 +142,18 @@ func Listen(path string, mode os.FileMode) (net.Listener, error) {
 		return nil, err
 	}
 
-	listener, info, err := bindAndPublish(dir, path, mode, dirInfo)
+	staging, err := os.MkdirTemp(dir, "")
+	if err != nil {
+		return nil, fmt.Errorf("create private socket directory: %w", err)
+	}
+	defer func() {
+		// Once published, the socket is usable even if directory cleanup fails.
+		if err := os.RemoveAll(staging); err != nil {
+			log.Warn("failed to remove temporary socket directory", "error", err)
+		}
+	}()
+
+	listener, info, err := bindAndPublish(staging, path, mode, dirInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -210,13 +239,7 @@ func acquireInstanceLock(path string) (*os.File, error) {
 // bindAndPublish binds the socket inside a private directory and publishes it
 // by rename once its mode is set, so the process umask never widens the socket
 // during the window between bind and chmod.
-func bindAndPublish(dir, path string, mode os.FileMode, dirInfo os.FileInfo) (*net.UnixListener, os.FileInfo, error) {
-	staging, err := os.MkdirTemp(dir, stagingPrefix)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create private socket directory: %w", err)
-	}
-	defer os.RemoveAll(staging)
-
+func bindAndPublish(staging, path string, mode os.FileMode, dirInfo os.FileInfo) (*net.UnixListener, os.FileInfo, error) {
 	staged := filepath.Join(staging, "s")
 
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: staged, Net: "unix"})
@@ -234,7 +257,7 @@ func bindAndPublish(dir, path string, mode os.FileMode, dirInfo os.FileInfo) (*n
 	}
 	if mode&0o060 != 0 && !socketGroupCanTraverse(dirInfo, info) {
 		_ = listener.Close()
-		return nil, nil, fmt.Errorf("socket group cannot traverse socket directory %q", dir)
+		return nil, nil, fmt.Errorf("socket group cannot traverse socket directory %q", filepath.Dir(path))
 	}
 
 	if err := os.Chmod(staged, mode); err != nil {

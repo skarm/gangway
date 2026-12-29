@@ -294,6 +294,20 @@ func performanceImage() []byte {
 	return body
 }
 
+// A single image can be published under many repository names. Exercise a
+// projected reply large enough to exceed the scratch pool retention limit.
+func performanceImageAliases() []byte {
+	image := imageInspect{ID: "sha256:" + strings.Repeat("b", 64)}
+	for i := range 1024 {
+		image.RepoDigests = append(image.RepoDigests, fmt.Sprintf("registry.example.com/team/app%d@%s", i, image.ID))
+	}
+	body, err := json.Marshal(image)
+	if err != nil {
+		panic(err)
+	}
+	return body
+}
+
 func performanceLogger() *slog.Logger {
 	return slog.New(slog.NewJSONHandler(io.Discard, nil))
 }
@@ -464,6 +478,7 @@ func BenchmarkProxy(b *testing.B) {
 		{"container_boundary", "GET", "/v1.56/containers/" + strings.Repeat("a", 64) + "/json", boundary},
 		{"container_boundary_chunked", "GET", "/v1.56/containers/" + strings.Repeat("a", 64) + "/json", boundary},
 		{"image", "GET", "/v1.56/images/registry.example.com/team/app:v1/json", performanceImage()},
+		{"image_aliases", "GET", "/v1.56/images/app:v1/json", performanceImageAliases()},
 		{"ping_GET", "GET", pingPath, nil},
 		{"ping_HEAD", "HEAD", pingPath, nil},
 	} {
@@ -595,13 +610,14 @@ func performanceWriteJSON(t *testing.T, path string, value any) {
 func performanceBackendProcess(t *testing.T, root, output string) {
 	scenario := os.Getenv("GANGWAY_PERF_SCENARIO")
 	body := performanceContainer(12, 24, 2048)
-	if scenario == "labels" {
+	switch scenario {
+	case "labels":
 		body = performanceContainer(256, 64, 8192)
-	} else if scenario == "large" {
+	case "large":
 		body = performanceContainer(1024, 192, 128<<10)
-	} else if scenario == "dense" {
+	case "dense":
 		body = denseLabelsBody(1<<20, "")
-	} else if scenario == "boundary" || scenario == "boundary_chunked" {
+	case "boundary", "boundary_chunked":
 		body = performanceContainer(12, 24, (1<<20)-len(performanceContainer(12, 24, 0)))
 	}
 	image := performanceImage()
@@ -652,8 +668,12 @@ func performanceBackendProcess(t *testing.T, root, output string) {
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	<-ctx.Done()
-	_ = server.Close()
-	<-done
+	if err := server.Close(); err != nil {
+		t.Error(err)
+	}
+	if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+		t.Errorf("backend Serve returned %v", err)
+	}
 	performanceWriteJSON(t, filepath.Join(output, "backend.json"), map[string]int64{
 		"requests": requests.Load(), "connections": connections.Load(), "canceled": canceled.Load(),
 	})
@@ -702,8 +722,7 @@ func performanceSaveProfile(t *testing.T, output, name, profile string, debug in
 		t.Error(err)
 		return
 	}
-	defer file.Close()
-	if err := pprof.Lookup(profile).WriteTo(file, debug); err != nil {
+	if err := errors.Join(pprof.Lookup(profile).WriteTo(file, debug), file.Close()); err != nil {
 		t.Error(err)
 	}
 }

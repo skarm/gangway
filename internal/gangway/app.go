@@ -109,9 +109,9 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// Run serves the proxy until ctx is done. Everything that can fail without side
-// effects is checked before the socket is created, so a rejected configuration
-// never leaves a socket behind.
+// Run serves the proxy until ctx is done. A nil log selects slog.Default.
+// Validate the configuration before creating a socket so a rejected
+// configuration never leaves a socket behind.
 func Run(ctx context.Context, opts Options, log *slog.Logger) error {
 	proxy := opts.Proxy.WithDefaults()
 
@@ -119,10 +119,17 @@ func Run(ctx context.Context, opts Options, log *slog.Logger) error {
 		return configErrorf("invalid proxy configuration: %w", err)
 	}
 
+	if err := opts.validateServerOptions(); err != nil {
+		return err
+	}
+
 	if err := ValidatePaths(opts.ListenSocket, proxy.DockerSocket); err != nil {
 		return fmt.Errorf("invalid socket configuration: %w", err)
 	}
 
+	if log == nil {
+		log = slog.Default()
+	}
 	proxy.Logger = log
 
 	handler, err := NewHandler(proxy)
@@ -131,7 +138,7 @@ func Run(ctx context.Context, opts Options, log *slog.Logger) error {
 	}
 	defer handler.Close()
 
-	socket, err := Listen(opts.ListenSocket, opts.SocketMode)
+	socket, err := listen(opts.ListenSocket, opts.SocketMode, log)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
@@ -141,15 +148,16 @@ func Run(ctx context.Context, opts Options, log *slog.Logger) error {
 	// that a permitted one needs.
 	authorized, err := AuthorizePeers(socket, opts.Peers, log)
 	if err != nil {
-		// A policy this platform cannot enforce is a configuration that can
-		// never work here, not an outage: Parse refuses it already, and this is
-		// the same refusal for a Run called directly.
 		return errors.Join(configErrorf("authorize socket peers: %w", err), socket.Close())
 	}
 
 	maxConnections := connectionsPerRequest * proxy.MaxConcurrent
 	listener := LimitConnections(authorized, maxConnections)
-	defer listener.Close()
+	defer func() {
+		if err := listener.Close(); err != nil {
+			log.Warn("failed to close proxy listener", "error", err)
+		}
+	}()
 
 	shutdownTimeout := opts.ShutdownTimeout
 	if shutdownTimeout == 0 {
@@ -157,9 +165,6 @@ func Run(ctx context.Context, opts Options, log *slog.Logger) error {
 	}
 
 	server := NewServer(handler, proxy.UpstreamTimeout, log)
-	// Serve already closes the server on every path it returns from; this keeps
-	// the ownership visible here and is a no-op after a graceful shutdown.
-	defer server.Close()
 
 	log.Info("gangway started",
 		"listen_socket", opts.ListenSocket,

@@ -37,11 +37,10 @@ func Probe(ctx context.Context, socketPath string) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-
+	closeErr := resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("proxy returned HTTP %d", resp.StatusCode)
 	}
 
-	return nil
+	return closeErr
 }

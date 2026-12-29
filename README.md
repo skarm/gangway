@@ -8,11 +8,14 @@ One Go executable, standard library only. Targets Linux.
 
 | Request | Response contains |
 | --- | --- |
-| `HEAD /_ping`, `GET /_ping` | status only (unversioned, for client version negotiation) |
+| `HEAD /_ping`, `GET /_ping` | status and negotiation headers, plus a local `OK` body for successful GET |
 | `GET /vX.Y/containers/<64-hex-id>/json` | `Config.Image`, `Config.Labels` |
 | `GET /vX.Y/images/<image-ref>/json` | `Id`, `RepoDigests` |
 
-Everything else is rejected, including request bodies and query strings, and
+On a successful ping the proxy copies only `Api-Version`, `Ostype`,
+`Docker-Experimental`, `Builder-Version` and `Swarm` when present.
+
+All other requests are rejected, including request bodies and query strings, and
 including the collection endpoints (`/images/json`, `/containers/json`) whose
 path is an inspect prefix and suffix with nothing between them. All other
 response fields, `Config.Env` among them, are dropped. Client headers,
@@ -65,7 +68,7 @@ Flags (`--help` for the full list):
   the socket permissions admit)
 - `--label-prefix=` (comma-separated container label key prefixes to relay;
   empty relays every label)
-- `--shutdown-timeout=0` (0 means upstream timeout plus 5s; explicit up to 2m)
+- `--shutdown-timeout=0` (0 means upstream timeout plus 5s; explicit 100ms to 2m)
 - `--log-level=info` (`debug`, `info`, `warn` or `error`)
 
 `--max-concurrent` bounds how many requests are open at once; `--max-rate`
@@ -73,9 +76,9 @@ bounds how many Docker is asked to serve over time, which the first does not:
 eight slots that each turn over in a millisecond are eight thousand inspects a
 second against the daemon. Excess requests receive HTTP 429 immediately rather
 than queueing, and a request refused for want of a slot receives 503 without
-spending a token — neither limit is charged for work Docker never did, so a
-client retrying into a busy proxy cannot exhaust the budget the requests being
-served need. The bucket holds four seconds of requests, and never fewer than
+spending a token. Each admitted attempt costs a token, even when the proxy
+cannot connect to Docker. The bucket holds four seconds of requests, and
+never fewer than
 `--max-concurrent` of them, so an agent that restarts and re-attests every
 workload at once is absorbed rather than refused; raise the rate for a node that
 sustains more than twenty-five attestations a second, which is two inspects
@@ -97,18 +100,22 @@ prefixes leave the proxy — set it to the prefixes your registration entries
 actually select on, and a label added somewhere else cannot reach a client just
 because it exists.
 
-`--max-response-bytes` and `--max-concurrent` together decide how much memory
-the process needs. A response costs up to sixteen times its own size in live
-heap once decoded — the JSON is the small part, the map its labels decode into
-is not — measured across everything a request holds at once: the bytes read from
-the daemon, the map they decoded to, the label filter applied to it, and the
-reply encoded beside them. `--label-prefix` adds nothing to that, because it
-edits the decoded map rather than building a second one. The worst case in
-flight is the product of the two limits times 16, logged as
-`worst_case_memory_bytes` at start-up: 128 MiB at the defaults. Give the process
-at least twice that, and expect a warning in the log when `GOMEMLIMIT` is set
-below it. `GOMEMLIMIT` on its own only makes the collector work harder; it
-cannot reclaim a response a request is still decoding.
+`--max-response-bytes` and `--max-concurrent` determine the response memory
+estimate logged as `worst_case_memory_bytes`. Multiply the two limits by 16
+to get 128 MiB at the defaults. The factor comes from tests that retain the
+input, decoded labels and encoded reply across all slots after garbage
+collection. Short, distinct label keys make the decoded map particularly
+expensive. Filtering deletes keys in place.
+
+Allow at least twice the estimate and check peak usage under your workload.
+Temporary allocations during encoding, connection buffers and runtime costs
+can raise the peak, especially with small response limits. The proxy warns
+when `GOMEMLIMIT` is below twice the estimate.
+
+Both socket paths must fit a Unix socket address (107 bytes on Linux).
+On Linux the server reserves 13 bytes for a temporary socket such as
+`/1234567890/s`, leaving 94 bytes for the directory path. A health check only
+connects to the published socket and needs no such reserve.
 
 Exit status 2 is a configuration mistake and status 1 is a runtime failure, a
 distinction `RestartPreventExitStatus=2` rests on. An out-of-range value, a
@@ -407,10 +414,8 @@ have. Read this section before deploying it.
   answered with either costs the other limit nothing. Idle accepted
   connections are reaped after two seconds without a request header, or a
   30-second keep-alive idle timeout.
-- The response-size and concurrency limits are the memory bound described under
-  the flags, and the response that reaches it is an ordinary one: nothing about
-  a container whose labels are many short keys is hostile. Sizing them past the
-  memory the process has turns a burst of attestations into an OOM kill.
+- Size the response and concurrency limits for a burst of attestations. Many
+  short label keys can make even ordinary responses expensive to decode.
 - Docker failures return a status code and a fixed message. Nothing the daemon
   wrote — no message field, no header, no redirect target — is forwarded, and
   logs are JSON on stdout that never contain Docker response bodies.

@@ -79,7 +79,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 	// concurrency limit: a burst smaller than the number of requests that may be
 	// in flight would make the rate limit, not the concurrency limit, decide how
 	// much work the proxy can start, which is not what either flag says.
-	burst := max(float64(cfg.MaxRate)*burstSeconds, float64(cfg.MaxConcurrent))
+	burst := max(cfg.MaxRate*burstSeconds, cfg.MaxConcurrent)
 
 	return &Handler{
 		client: &http.Client{
@@ -93,8 +93,8 @@ func NewHandler(cfg Config) (*Handler, error) {
 		maxResponseBytes: cfg.MaxResponseBytes,
 		labelPrefixes:    prepareLabelPrefixes(cfg.LabelPrefixes),
 		inFlight:         make(chan struct{}, cfg.MaxConcurrent),
-		limiter:          newBucket(float64(cfg.MaxRate), burst, time.Now()),
-		upstreamWarn:     newBucket(1/upstreamWarnInterval.Seconds(), 1, time.Now()),
+		limiter:          newBucket(cfg.MaxRate, burst, time.Second, time.Now()),
+		upstreamWarn:     newBucket(1, 1, upstreamWarnInterval, time.Now()),
 		log:              cfg.Logger,
 	}, nil
 }

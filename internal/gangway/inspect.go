@@ -119,9 +119,12 @@ type imageInspect struct {
 }
 
 func (h *Handler) handleImageInspect(w http.ResponseWriter, r *http.Request, path string) {
+	buf := getBuffer()
+	defer putBuffer(buf)
+
 	var decoded imageInspect
 
-	if !h.fetchJSON(w, r, path, &decoded, nil) {
+	if !h.fetchJSON(w, r, path, &decoded, buf) {
 		return
 	}
 
@@ -130,7 +133,7 @@ func (h *Handler) handleImageInspect(w http.ResponseWriter, r *http.Request, pat
 		return
 	}
 
-	writeJSON(w, http.StatusOK, decoded)
+	writeJSONBuffer(w, http.StatusOK, decoded, buf)
 }
 
 // fetchJSON performs the upstream inspect request and decodes only the fields
@@ -142,23 +145,15 @@ func (h *Handler) fetchJSON(w http.ResponseWriter, r *http.Request, path string,
 		h.writeUpstreamUnavailable(w, r, err)
 		return false
 	}
-	defer resp.Body.Close()
+	defer h.closeUpstreamBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
 		h.writeUpstreamStatus(w, r, resp)
 		return false
 	}
 
-	// ContentLength is -1 when the daemon sent no length or framed the response
-	// in chunks, which decodeJSON reads as "no hint" rather than as a size.
-	// Image replies are small and already reuse the bounded pool between read
-	// and write. Containers can carry labels past that pool's retention cap;
-	// keeping their scratch buffer avoids allocating a second large buffer.
-	if buf == nil {
-		err = decodeJSON(resp.Body, h.maxResponseBytes, resp.ContentLength, dst)
-	} else {
-		err = decodeJSONBuffer(resp.Body, h.maxResponseBytes, resp.ContentLength, dst, buf)
-	}
+	// A negative ContentLength leaves the buffer size unspecified.
+	err = decodeJSONBuffer(resp.Body, h.maxResponseBytes, resp.ContentLength, dst, buf)
 	if err != nil {
 		h.writeUpstreamInvalid(w, r, err)
 		return false

@@ -1,6 +1,8 @@
 package gangway_test
 
 import (
+	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,7 +54,6 @@ func TestConfigDefaultsAndBoundaries(t *testing.T) {
 		"negative rate":        {DockerSocket: "/unused.sock", MaxRate: -1},
 		"large rate":           {DockerSocket: "/unused.sock", MaxRate: 100_001},
 		"empty label prefix":   {DockerSocket: "/unused.sock", LabelPrefixes: []string{"spiffe.io/", ""}},
-		"too many prefixes":    {DockerSocket: "/unused.sock", LabelPrefixes: make([]string, 65)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := cfg.WithDefaults().Validate(); err == nil {
@@ -73,5 +74,28 @@ func TestConfigDefaultsAndBoundaries(t *testing.T) {
 	defer h.Close()
 	if !h.HasLogger() {
 		t.Fatal("default logger is nil")
+	}
+}
+
+func TestLabelPrefixCountLimit(t *testing.T) {
+	for _, n := range []int{64, 65} {
+		prefixes := make([]string, n)
+		for i := range prefixes {
+			prefixes[i] = "a"
+		}
+		cfg := gangway.Config{DockerSocket: "/unused.sock", LabelPrefixes: prefixes}.WithDefaults()
+		if err := cfg.Validate(); (err != nil) != (n > 64) {
+			t.Errorf("Validate with %d prefixes: %v", n, err)
+		}
+		h, err := gangway.NewHandler(cfg)
+		if h != nil {
+			h.Close()
+		}
+		if (err != nil) != (n > 64) {
+			t.Errorf("NewHandler with %d prefixes: %v", n, err)
+		}
+		if _, err := gangway.Parse([]string{"--label-prefix=" + strings.Join(prefixes, ",")}, io.Discard); (err != nil) != (n > 64) {
+			t.Errorf("Parse with %d prefixes: %v", n, err)
+		}
 	}
 }

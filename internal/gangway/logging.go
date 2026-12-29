@@ -16,7 +16,7 @@ import (
 func redirectStandardLog(log *slog.Logger) {
 	stdlog.SetOutput(&standardLogWriter{
 		log:  log,
-		warn: newBucket(1/upstreamWarnInterval.Seconds(), 1, time.Now()),
+		warn: newBucket(1, 1, upstreamWarnInterval, time.Now()),
 	})
 }
 

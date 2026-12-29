@@ -6,7 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
+
+// A filesystem address needs a trailing NUL in sun_path.
+const maxSocketPathBytes = len(syscall.RawSockaddrUnix{}.Path) - 1
 
 // maxPathComponents budgets both symlink hops and path depth while resolving.
 const maxPathComponents = 255
@@ -19,6 +23,10 @@ func validateSocketPathSyntax(path string) error {
 	}
 	if strings.IndexByte(path, 0) >= 0 {
 		return configErrorf("socket path must not contain NUL: %q", path)
+	}
+	// A rename can publish a longer name even though no Go client can dial it.
+	if len(path) > maxSocketPathBytes {
+		return configErrorf("socket path exceeds %d bytes: %q", maxSocketPathBytes, path)
 	}
 	// A trailing separator or dot component always names a directory,
 	// even if it does not exist yet. No Unix socket can be dialed there.

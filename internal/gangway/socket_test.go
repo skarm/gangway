@@ -2,10 +2,13 @@ package gangway_test
 
 import (
 	"errors"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -197,6 +200,85 @@ func TestListenRejectsInvalidPathSyntaxAsConfiguration(t *testing.T) {
 		if !errors.As(err, new(*gangway.ConfigError)) {
 			t.Errorf("Listen(%q): error = %v, want ConfigError", path, err)
 		}
+	}
+}
+
+func TestSocketPathByteLimit(t *testing.T) {
+	dir := socketDir(t)
+	maxBytes := len(syscall.RawSockaddrUnix{}.Path) - 1
+	path := dir + "/é" + strings.Repeat("x", maxBytes-len(dir)-len("/é"))
+	for _, flag := range []string{"--listen-socket=", "--docker-socket="} {
+		if _, err := gangway.Parse([]string{flag + path}, io.Discard); err != nil {
+			t.Errorf("%s rejected a %d-byte path: %v", flag, maxBytes, err)
+		}
+		if _, err := gangway.Parse([]string{flag + path + "x"}, io.Discard); err == nil {
+			t.Errorf("%s accepted a %d-byte path", flag, maxBytes+1)
+		}
+	}
+	listener, err := gangway.Listen(path+"x", 0o600)
+	if listener != nil {
+		_ = listener.Close()
+	}
+	if !errors.As(err, new(*gangway.ConfigError)) {
+		t.Errorf("Listen error = %v, want ConfigError", err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Errorf("directory after rejected path = %v, error = %v", entries, err)
+	}
+	listener, err = gangway.Listen(path, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := listener.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	conn, err := net.DialTimeout("unix", path, awaitTimeout)
+	if err != nil {
+		t.Fatalf("dial %d-byte path: %v", maxBytes, err)
+	}
+	_ = conn.Close()
+}
+
+func TestHealthcheckNeedsNoStagingDirectory(t *testing.T) {
+	socket := startDocker(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	base := socketDir(t) + "/"
+	alias := base + strings.Repeat("x", len(syscall.RawSockaddrUnix{}.Path)-1-len(base)-len("/docker.sock"))
+	if err := os.Symlink(filepath.Dir(socket), alias); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--healthcheck", "--listen-socket=" + filepath.Join(alias, filepath.Base(socket))}
+	if code := gangway.Main(args, io.Discard, io.Discard); code != 0 {
+		t.Errorf("healthcheck at maximum address length exited %d", code)
+	}
+}
+
+func TestListenReservesRoomForStaging(t *testing.T) {
+	base := socketDir(t) + "/"
+	maxDir := len(syscall.RawSockaddrUnix{}.Path) - 1 - len("/1234567890/s")
+	dir := base + strings.Repeat("d", maxDir-len(base))
+	tooLong := dir + "x"
+	if _, err := gangway.Parse([]string{"--listen-socket=" + tooLong + "/p"}, io.Discard); err == nil {
+		t.Error("accepted a directory without space for staging")
+	}
+	if listener, err := gangway.Listen(tooLong+"/p", 0o600); !errors.As(err, new(*gangway.ConfigError)) {
+		if listener != nil {
+			_ = listener.Close()
+		}
+		t.Errorf("Listen error = %v, want ConfigError", err)
+	}
+	if _, err := os.Stat(tooLong); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("invalid directory touched: %v", err)
+	}
+	listener, err := gangway.Listen(dir+"/p", 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := listener.Close(); err != nil {
+		t.Error(err)
 	}
 }
 

@@ -1,6 +1,7 @@
 package gangway
 
 import (
+	"bytes"
 	"io"
 	"log/slog"
 	"net"
@@ -17,6 +18,12 @@ const (
 	DefaultDockerSocket = defaultDockerSocket
 )
 
+func decodeJSON(r io.Reader, maxBytes, hint int64, dst any) error {
+	buf := getBuffer()
+	defer putBuffer(buf)
+	return decodeJSONBuffer(r, maxBytes, hint, dst, buf)
+}
+
 // DecodeJSON exposes the bounded JSON decoder. hint is the response's declared
 // length; tests that are not about buffer sizing pass 0 for "none".
 func DecodeJSON(r io.Reader, maxBytes, hint int64, dst any) error {
@@ -25,7 +32,10 @@ func DecodeJSON(r io.Reader, maxBytes, hint int64, dst any) error {
 
 // WriteJSON exposes the reply writer, so the path taken when a value cannot be
 // encoded can be exercised with a value that cannot be.
-func WriteJSON(w http.ResponseWriter, status int, value any) { writeJSON(w, status, value) }
+func WriteJSON(w http.ResponseWriter, status int, value any) {
+	var buf bytes.Buffer
+	writeJSONBuffer(w, status, value, &buf)
+}
 
 // PathForLog exposes the log-path truncation.
 func PathForLog(path string) string { return pathForLog(path) }
@@ -80,8 +90,8 @@ func AuthorizePeersAs(listener net.Listener, policy PeerPolicy, self uint32, log
 type Bucket struct{ inner *bucket }
 
 // NewBucket builds a bucket the way the handler does.
-func NewBucket(rate, capacity float64, now time.Time) *Bucket {
-	return &Bucket{inner: newBucket(rate, capacity, now)}
+func NewBucket(rate, capacity int, period time.Duration, now time.Time) *Bucket {
+	return &Bucket{inner: newBucket(rate, capacity, period, now)}
 }
 
 // Allow takes a token as of now, reporting whether one was available.
@@ -90,24 +100,6 @@ func (b *Bucket) Allow(now time.Time) bool { return b.inner.allow(now) }
 // Unlimited reports whether the configuration asked for no rate limit at all,
 // which the handler represents as the absent bucket Allow always admits.
 func (b *Bucket) Unlimited() bool { return b.inner == nil }
-
-// Tokens reports what the bucket holds as of now, without taking any. It is how
-// a test names the boundary it is checking when a refill lands mid-request.
-func (b *Bucket) Tokens(now time.Time) float64 {
-	if b.inner == nil {
-		return 0
-	}
-
-	b.inner.mu.Lock()
-	defer b.inner.mu.Unlock()
-
-	tokens := b.inner.tokens
-	if elapsed := now.Sub(b.inner.last); elapsed > 0 {
-		tokens = min(b.inner.capacity, tokens+elapsed.Seconds()*b.inner.rate)
-	}
-
-	return tokens
-}
 
 // FilterLabels exposes the label allowlist as the handler applies it.
 func (h *Handler) FilterLabels(labels map[string]string) map[string]string {
